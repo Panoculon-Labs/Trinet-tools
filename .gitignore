@@ -20,6 +20,8 @@ out/
 *.imu
 *.vts
 *.h264
+# ... except the synthetic test fixtures (random bytes, no recording: made by tests/firmware.py make_fixtures)
+!tests/fixtures/firmware_recovered/**
 
 # Delivery ZIPs produced by scripts/ingest_sd_card.py. These contain real
 # recordings -- never commit them.
