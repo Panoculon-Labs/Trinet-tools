@@ -279,7 +279,8 @@ def read_movie(path: str | Path) -> Movie:
         kinds = [k for k, *_ in top]
         if b"moof" in kinds:
             raise Mp4Error(f"{path.name}: the recording is still in fragments (the camera did not finish "
-                           "writing it); rebuild its index first with scripts/repair_recordings.py")
+                           "writing it); rebuild its index first with scripts/repair_recordings.py "
+                           "(trinet_tools.repair)")
         moovs = [(o, sz) for k, o, sz, _h in top if k == b"moov"]
         if not moovs:
             raise Mp4Error(f"{path.name}: no movie index (moov) - the file is incomplete")
@@ -295,7 +296,7 @@ def read_movie(path: str | Path) -> Movie:
     mhdr = 16 if struct.unpack_from(">I", m, 0)[0] == 1 else 8
     if find_box(m, mhdr, len(m), b"mvex"):
         raise Mp4Error(f"{path.name}: the recording is fragmented; rebuild its index first with "
-                       "scripts/repair_recordings.py")
+                       "scripts/repair_recordings.py (trinet_tools.repair)")
     r = find_box(m, mhdr, len(m), b"mvhd")
     if not r:
         raise Mp4Error(f"{path.name}: no movie header")
@@ -349,8 +350,8 @@ def patch_duration(b: bytes, dur: int, off_v0: int, off_v1: int, next_track_id: 
 
 
 def stbl(stsd: bytes, durations: np.ndarray, sizes: np.ndarray, offsets: np.ndarray,
-         sync: np.ndarray | None, use64: bool) -> bytes:
-    """A sample table with one sample per chunk."""
+         sync: np.ndarray | None, use64: bool, extra: tuple[bytes, ...] = ()) -> bytes:
+    """A sample table with one sample per chunk (``extra``: whole boxes appended, e.g. sgpd / sbgp)."""
     n = len(sizes)
     # stts: run-length encoded durations
     if n:
@@ -372,6 +373,7 @@ def stbl(stsd: bytes, durations: np.ndarray, sizes: np.ndarray, offsets: np.ndar
         parts.append(fullbox(b"co64", 0, 0, struct.pack(">I", n), np.asarray(offsets).astype(">u8").tobytes()))
     else:
         parts.append(fullbox(b"stco", 0, 0, struct.pack(">I", n), np.asarray(offsets).astype(">u4").tobytes()))
+    parts.extend(extra)
     return box(b"stbl", *parts)
 
 

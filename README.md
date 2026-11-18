@@ -140,17 +140,23 @@ per-unit calibration service have none stored; use the
 for your hardware version. In Python, see `trinet_tools.device_calibration`
 (`from_mp4`, `read_uvc`, `read_ncm`, `to_calibration_json`).
 
-### Recording shows only ~1 second? Repair it (bulk)
+### Recording shows only ~1 second, or the camera lost power? Repair it
 
-Some recordings play back as only **~1 second long** (or get rejected as
-"corrupt"/truncated) in certain players, web uploaders, or editors — even though
-the full clip is there and plays fine in VLC/QuickTime. This happens when the
-MP4 is written in a *fragmented* layout that naive readers don't fully parse.
+A camera that loses power (or whose card is pulled) mid-take leaves recordings it
+did not finish: they play as **~1 second long** (or get rejected as
+"corrupt"/truncated) in naive players, web uploaders and editors, their last
+second may be cut off mid-write, their sidecars may end in half a record, and
+the take often carries a `<take>.inprogress` file. (The camera finishes such
+takes itself on its next boot; cards copied before that need this.)
 
-`repair_recordings.py` rewrites every affected MP4 in a folder into a standard
-MP4 that plays everywhere. It does **not** re-encode or move the video/audio —
-it just rebuilds the index — so it's fast and lossless, preserves audio, and is
-crash-safe. **No dependencies** (standard-library Python 3 only; no `ffmpeg`).
+`repair_recordings.py` finishes every such recording in a folder as the camera
+would have: one complete index over every fragment, the embedded metadata
+(motion, frame times, log, identity, the take's boot id, the calibration when
+one is found), sidecars cut to whole records, the `.inprogress` marker removed.
+It does **not** re-encode, move or delete video/audio bytes — a cut-off last
+fragment is closed and its whole frames kept — so it's fast and lossless, and
+it is crash-safe (a second run finishes an interrupted one). Needs numpy only
+(no `ffmpeg`).
 
 ```bash
 # Fix every .mp4 in a folder (in place):
@@ -159,11 +165,15 @@ python3 scripts/repair_recordings.py /path/to/recordings
 # Include subfolders, and keep a .bak of each file you change:
 python3 scripts/repair_recordings.py /path/to/recordings --recursive --backup
 
-# See what would change without touching anything:
+# See what would change without touching anything (--json: one report per video):
 python3 scripts/repair_recordings.py /path/to/recordings --dry-run
 ```
 
-Already-standard files are left untouched, and re-running is safe (idempotent).
+Finished files are left untouched, and re-running is safe (idempotent). A file
+the camera stopped before saving any video (no index, or an index without
+frames) is reported and left as it is. Library: `trinet_tools.repair`
+(`classify`, `repair_mp4`, `repair_sidecars`, `repair_take`); the algorithm,
+box by box, is [`docs/repair.md`](docs/repair.md).
 
 ### Parse a recording in Python
 

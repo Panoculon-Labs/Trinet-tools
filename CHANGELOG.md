@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — repair recordings a power cut left unfinished (`trinet_tools.repair`)
+
+`scripts/repair_recordings.py` is now a command line over the new
+`trinet_tools.repair` (same flags, plus `--json`), and handles every way a
+power cut (or a card pulled mid-take) leaves a recording:
+
+- `classify(mp4)`: `ok`, `fragmented`, `cut_short` (the last box runs past the
+  end of the file, or the tail was never written), `interrupted` (the camera's
+  finish stopped between appending the index and renaming the old one, or the
+  old firmware's doubled index), `header_only` / `no_index` (nothing to repair,
+  said in plain words).
+- `repair_mp4`: in place and crash-safe — the cut-off last box is closed at the
+  end of the file (bytes kept), a new index built from the stub moov and every
+  fragment (live or already renamed; an appended index is checked against the
+  fragments, never trusted), the metadata a finished file carries (TMF track
+  from the sidecars, `tmfm` with the marker's boot id, `tmfc` when a calibration
+  is found), appended and fsync'd before the old index is renamed `free`. Whole
+  frames of a cut-off fragment are kept; data the card never got is found by a
+  NAL-unit check of the last 15 s. Audio durations snapped as the camera does.
+  Repairing twice is repairing once.
+- `repair_sidecars`: `.vts` / `.imu` / `.tel` cut to whole records, unwritten
+  records at the end dropped, `.tel` `record_count` written.
+- `repair_take`: a folder or a kit at once; the `.inprogress` marker is removed
+  when every video of its take is finished.
+- The real power-cut file of sample 1 (`Mono-Left/*.mp4.orig`: 143 fragments,
+  a metadata `mdat` cut 4.3 MB short after `mfra`) comes back with all 143
+  fragments and 4291 frames (= its `.vts`); the camera's own partial metadata
+  bytes equal the repair's; PyAV decodes every frame. The camera's boot-time
+  repair would drop its last fragment there.
+- `tests/synth_mp4.write_fragmented_mp4`: recordings laid out as the camera's
+  muxer writes them (stub moov + mvex, moof/traf/tfdt/trun per GOP, mfra), with
+  the camera's finish and power-cut states (`camera_finish`, `torn_tmf`,
+  `make_power_cut_kit`). `mp4.stbl` takes extra boxes (sgpd / sbgp).
+- Spec for ports: [`docs/repair.md`](docs/repair.md).
+
 ## Unreleased — cut a recording to a segment (`scripts/cut_recording.py`)
 
 Cuts one camera or a whole wrist kit to a time window on the master clock; the
