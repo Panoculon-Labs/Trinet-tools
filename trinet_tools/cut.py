@@ -174,7 +174,7 @@ def cut_tel(data: bytes, lo_ns: int, hi_ns: int) -> bytes:
     out = bytearray(data[:TEL_HEADER])
     if len(keep):
         out += rows[int(keep[0]):int(keep[-1]) + 1].tobytes()
-    struct.pack_into("<I", out, 16, (len(out) - TEL_HEADER) // TEL_RECORD)
+    struct.pack_into("<Q", out, 16, (len(out) - TEL_HEADER) // TEL_RECORD)   # record_count: u64 LE
     return bytes(out)
 
 

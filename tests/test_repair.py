@@ -400,7 +400,7 @@ def test_sidecars_keep_whole_records_only(tmp_path):
     assert (tmp_path / "a.vts").read_bytes() == vts
     assert (tmp_path / "a.imu").read_bytes() == imu
     t = (tmp_path / "a.tel").read_bytes()
-    assert t[32:] == tel[32:] and struct.unpack_from("<I", t, 16)[0] == 4
+    assert t[32:] == tel[32:] and struct.unpack_from("<Q", t, 16)[0] == 4          # record_count: u64 LE
     assert out["vts"]["dropped_records"] == 1 and out["vts"]["partial_bytes"] == 20
     assert out["vts"]["skew_unknown"] is True                         # SKEW_VALID was never stamped
     assert out["tel"]["record_count_fixed"] == 0
@@ -555,3 +555,67 @@ def test_real_repaired_file_cuts(real_copy, tmp_path):
                        tmp_path / "out")
     assert rep["frames"] > 800
     assert M.read_movie(tmp_path / "out" / f"{name}.mp4").track("vide").n == rep["frames"]
+
+
+# ----------------------------------------------------------------- SD-card encryption (firmware 0.5.16)
+def _md5s(folder: Path) -> dict:
+    import hashlib  # noqa: PLC0415
+
+    return {p.name: hashlib.md5(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
+
+
+def test_an_encrypted_power_cut_kit_is_repaired_without_touching_what_is_encrypted(tmp_path):
+    """docs/sd_encryption.md: video slices / SEI, audio frames and every sidecar byte are ciphertext; the MP4
+    structure, parameter sets and a clear key SEI before each keyframe are not. The structure is repaired (the
+    decryptor needs the sample offsets as they are); no metadata track is built and no sidecar is touched."""
+    src = tmp_path / "kit"
+    kit = S.make_power_cut_kit(src, encrypted=True)
+    side = {p.name: p.read_bytes() for p in src.rglob("*") if p.suffix in (".vts", ".imu", ".tel")}
+    assert all(not d.startswith((b"TRIVTS01", b"TRIMU001", b"TRTEL01")) for d in side.values())
+    reps = R.repair_take(src)
+    assert len(reps) == 4 and all(r.ok and r.repaired and r.encrypted and r.encryption == "tkey" for r in reps)
+    assert {p.name: p.read_bytes() for p in src.rglob("*") if p.suffix in (".vts", ".imu", ".tel")} == side
+    assert not (src / "Stereo-Head" / "grp123456_cae8dabe_take0001.inprogress").exists()
+    for p in src.rglob("*.mp4"):
+        assert R.classify(p) == "ok"
+        m = M.read_movie(p)
+        assert m.tmf_track() is None                                   # no fold of ciphertext
+        exp = kit["expected"][p.name]
+        v = m.track("vide")
+        keep = exp["v_off"] + exp["v_sizes"] <= v.offsets[-1] + v.sizes[-1]
+        _table_eq(v, exp["v_off"][keep], exp["v_sizes"][keep], exp["v_dur"][keep], exp["v_sync"][keep])
+        with open(p, "rb") as f:                                       # the key SEI is where the decryptor finds it
+            f.seek(int(v.offsets[0]))
+            assert S.KEY_SEI_UUID in f.read(int(v.sizes[0]))
+        meta = json.loads(R.udta_box(p, b"tmfm"))
+        assert meta["repair"]["encrypted"] is True and meta["generator"] == "trinet-tools-repair"
+        assert not {"imu_version", "vts_version", "sync", "drops", "thermal"} & set(meta)   # no sidecar summaries
+        rep = R.repair_mp4(p)
+        assert rep.case == "ok" and rep.encrypted and not rep.repaired
+
+
+def test_encryption_is_seen_by_its_key_file_its_key_sei_or_its_sidecars(tmp_path):
+    p, _exp = _mono(tmp_path / "a", encrypted=True)
+    (tmp_path / "a" / "grp1_aabbccdd_1.tkey").write_bytes(S.tkey_bytes())
+    assert R.encryption(p) == "tkey"
+    (tmp_path / "a" / "grp1_aabbccdd_1.tkey").unlink()
+    assert R.encryption(p) == "key_sei"                              # no key file: the video itself says so
+    q, _exp = _mono(tmp_path / "b")
+    assert R.encryption(q) is None
+    S.encrypt_sidecar(tmp_path / "b" / "grp1_aabbccdd_1.vts")
+    assert R.encryption(q) == "sidecars"                             # a sidecar without its magic
+    # a camera-finished encrypted file: finished, untouched, said to be encrypted
+    p2, exp2 = _mono(tmp_path / "c", encrypted=True)
+    S.camera_finish(p2, exp2, tmfm=b'{"tmf_schema":2,"source":"sd"}', rename="all")
+    before = p2.read_bytes()
+    rep = R.repair_mp4(p2)
+    assert rep.case == "ok" and rep.encrypted and rep.encryption == "key_sei" and p2.read_bytes() == before
+
+
+def test_the_sidecars_of_an_encrypted_take_are_never_touched(tmp_path):
+    n = 30
+    vts = S.vts_bytes(10 * NS + np.arange(n) * 33_333_333, 5)
+    (tmp_path / "t_L.vts").write_bytes(vts + bytes(20))               # even one that reads as a cut-off sidecar
+    (tmp_path / "t.tkey").write_bytes(S.tkey_bytes())
+    [info] = R.repair_sidecars([tmp_path / "t_L.vts"])
+    assert info["encrypted"] and not info["changed"] and (tmp_path / "t_L.vts").read_bytes() == vts + bytes(20)

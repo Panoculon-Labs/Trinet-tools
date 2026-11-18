@@ -706,10 +706,29 @@ def _classify(path: Path, sc: Scan) -> tuple[str, Tables | None, str | None]:
         lost = sum(t.dropped for t in tb.tracks)
         return ("cut_short" if sc.torn or lost else "ok"), tb, None
     if sc.final is not None:
-        clean = agrees(read_moov(path, sc.final), tb) and not sc.live_fragments and sc.stub.kind != b"moov" \
-            and not sc.role("mfra", "old_moov") and not sc.torn
+        clean = agrees(read_moov(path, sc.final), tb) and not sc.live_fragments and \
+            (sc.stub is None or sc.stub.kind != b"moov") and not sc.role("mfra", "old_moov") and \
+            (not sc.torn or harmless_tail(path, sc))
         return ("ok" if clean else "interrupted"), tb, None
     return unfinished, tb, None
+
+
+ZERO_TAIL_MAX = 64 << 20
+
+
+def harmless_tail(path, sc: Scan) -> bool:
+    """A tail after the final moov that holds nothing: zero bytes, apart from stray ``free`` words. The
+    camera's 0.5.14 boot repair leaves one: it truncates the file at the last fragment, appends its
+    index, then still renames the (cut-off) ``mfra`` -- a 4-byte write past the new end, so the file
+    grows by a hole that ends in ``free``. Players read past it; such a file is finished (``ok``)."""
+    t = sc.tail
+    if t is None or sc.final is None or sc.tail_kind not in ("garbage", "partial_header") or \
+            t.offset < sc.final.end or sc.size - t.offset > ZERO_TAIL_MAX:
+        return False
+    with open(path, "rb") as f:
+        f.seek(t.offset)
+        data = f.read(sc.size - t.offset)
+    return not data.replace(b"free", b"").strip(b"\x00")
 
 
 def classify(path) -> str:
@@ -763,10 +782,10 @@ def whole_records(data: bytes, kind: str) -> tuple[bytes, dict]:
     out = data[:hdr + keep * rs]
     info = {"readable": True, "records": keep, "dropped_records": n - keep, "partial_bytes": partial}
     if kind == "tel":
-        (cnt,) = struct.unpack_from("<I", data, 16)
+        (cnt,) = struct.unpack_from("<Q", data, 16)          # record_count: u64 LE (thermal_telemetry.c)
         if cnt != keep:
             out = bytearray(out)
-            struct.pack_into("<I", out, 16, keep)
+            struct.pack_into("<Q", out, 16, keep)
             out = bytes(out)
             info["record_count_fixed"] = cnt
     if kind == "vts" and struct.unpack_from("<I", data, 8)[0] >= 3:
@@ -780,7 +799,8 @@ SIDECAR_KINDS = {".vts": "vts", ".imu": "imu", ".tel": "tel"}
 
 def repair_sidecars(paths, *, dry_run: bool = False) -> list[dict]:
     """Cut ``.vts`` / ``.imu`` / ``.tel`` files to their header + whole records, drop zero /
-    out-of-order records at the end and write ``.tel``'s ``record_count``. A ``.vts`` clock skew the
+    out-of-order records at the end and write ``.tel``'s ``record_count`` (u64 LE at offset 16).
+    Sidecars of an encrypted take (a ``.tkey`` beside them, or no magic) are never touched. A ``.vts`` clock skew the
     camera did not get to stamp stays as it is (``skew_unknown``: the offset and quality are right
     from the first frame). One dict per file: what was found and done."""
     out = []
@@ -788,6 +808,11 @@ def repair_sidecars(paths, *, dry_run: bool = False) -> list[dict]:
         kind = SIDECAR_KINDS.get(p.suffix.lower())
         if kind is None or not p.is_file():
             continue
+        m = _EYE.match(p.stem)
+        if p.with_name(f"{m.group('base') if m else p.stem}.tkey").exists() or \
+                p.with_name(f"{p.stem}.tkey").exists():
+            out.append({"file": p.name, "kind": kind, "readable": False, "changed": False, "encrypted": True})
+            continue                       # an encrypted take: its sidecars are ciphertext, never touched
         data = p.read_bytes()
         fixed, info = whole_records(data, kind)
         info.update(file=p.name, kind=kind, changed=fixed != data)
@@ -821,6 +846,7 @@ class Companions:
     json: Path | None
     pair: Path | None                # the other eye's MP4
     marker: Path | None              # <base>.inprogress
+    tkey: Path | None = None         # <base>.tkey: the take is encrypted by the camera (docs/sd_encryption.md)
 
     @property
     def sidecars(self) -> list[Path]:
@@ -840,7 +866,58 @@ def companions(mp4) -> Companions:
         return p if p.is_file() else None
     pair = ex(d / f"{base}_{'R' if eye == 'L' else 'L'}.mp4") if eye else None
     return Companions(mp4, base, eye, ex(d / f"{stem}.vts"), ex(d / f"{base}.imu"), ex(d / f"{base}.tel"),
-                      ex(d / f"{base}.json"), pair, ex(d / f"{base}.inprogress"))
+                      ex(d / f"{base}.json"), pair, ex(d / f"{base}.inprogress"), ex(d / f"{base}.tkey"))
+
+
+# ---- SD-card encryption (firmware 0.5.16, Trinet docs/sd_encryption.md) ----------------------------------------
+KEY_SEI_UUID = b"TRINETSDENCKEYv1"   # the clear key SEI the camera puts before every keyframe of an encrypted take
+TKEY_MAGIC = b"TKEY"                 # <base>.tkey, 272 bytes: TKEY | 01 | alg | 00 00 | key_id(8) | wrapped(256)
+SIDECAR_MAGIC = {"vts": (b"TRIVTS01", 32), "imu": (b"TRIMU001", 64), "tel": (b"TRTEL01", 32)}
+
+
+def _first_video_sample(path: Path, sc: Scan) -> bytes:
+    tmpl = sc.stub or sc.index or sc.final
+    if tmpl is None:
+        return b""
+    try:
+        mv = read_moov(path, tmpl)
+    except (RepairError, struct.error, IndexError, ValueError):
+        return b""
+    v = next((t for t, _x in mv.tracks if t.handler == b"vide" and t.n), None)
+    if v is None:
+        return b""
+    with open(path, "rb") as f:
+        return _read(f, int(v.offsets[0]), min(int(v.sizes[0]), 1 << 20))
+
+
+def encryption(mp4, sc: Scan | None = None) -> str | None:
+    """Why a camera MP4's take is encrypted by the camera, None when it is not: ``"tkey"`` (its
+    ``<base>.tkey`` key file is beside it), ``"key_sei"`` (the clear key SEI, UUID
+    ``TRINETSDENCKEYv1``, is in its first video sample), ``"sidecars"`` (a ``.vts`` / ``.imu`` /
+    ``.tel`` of it without its magic, at least a header long: wholly encrypted). The MP4 structure
+    of an encrypted take is in the clear (it can be repaired; the decryptor needs its sample
+    offsets), its video slices / SEI, audio frames and sidecars are not."""
+    mp4 = Path(mp4)
+    c = companions(mp4)
+    if c.tkey is not None:
+        return "tkey"
+    try:
+        if KEY_SEI_UUID in _first_video_sample(mp4, sc or scan(mp4)):
+            return "key_sei"
+    except OSError:
+        pass
+    for kind, side in (("vts", c.vts), ("imu", c.imu), ("tel", c.tel)):
+        if side is None:
+            continue
+        magic, hdr = SIDECAR_MAGIC[kind]
+        try:
+            with open(side, "rb") as f:
+                head = f.read(8)
+        except OSError:
+            continue
+        if side.stat().st_size >= hdr and not head.startswith(magic):
+            return "sidecars"
+    return None
 
 
 def read_marker(path) -> str | None:
@@ -971,6 +1048,8 @@ class Report:
     boot_id_source: str | None = None
     audio_snapped: int = 0
     timeline_fixes: int = 0
+    encrypted: bool = False          # the camera encrypted this take (no metadata track built, sidecars untouched)
+    encryption: str | None = None    # how that was seen: "tkey" | "key_sei" | "sidecars"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1070,7 +1149,7 @@ def _trak(boxes: dict, timescale: int, movie_ts: int, durations, sizes, offsets,
 
 
 def _meta_strings(c: Companions, codec: str | None, boot_id: str | None, case: str, fragments: int,
-                  meta: dict | None) -> TW.MetaStrings:
+                  meta: dict | None, encrypted: bool = False) -> TW.MetaStrings:
     """tmfm identity for a file the camera did not finish: device id (.imu header / .json), eye and
     pair file from the names, codec from the sample entry, the marker's boot id; firmware version
     and generation from the other eye's metadata when it has them; ``meta`` overrides."""
@@ -1096,7 +1175,7 @@ def _meta_strings(c: Companions, codec: str | None, boot_id: str | None, case: s
     for k, v in (meta or {}).items():
         if k != "extra" and hasattr(s, k) and v is not None:
             setattr(s, k, v)
-    s.extra = {"repair": {"case": case, "fragments": fragments}}
+    s.extra = {"repair": {"case": case, "fragments": fragments, **({"encrypted": True} if encrypted else {})}}
     return s
 
 
@@ -1143,7 +1222,7 @@ def _new_index(path: Path, sc: Scan, tb: Tables, final: _Moov | None, c: Compani
     if not any(k == b"tmfm" for k, _b in udta):
         v = tb.track(b"vide")
         codec = CODEC_NAMES.get(v.sample_entry) if v is not None else None
-        ms = _meta_strings(c, codec, boot_id, case, tb.fragments, meta)
+        ms = _meta_strings(c, codec, boot_id, case, tb.fragments, meta, rep.encrypted)
         tmfm = TW.build_meta_json(ms, images.get("imu"), images.get("vts"), images.get("tel"))
         udta = [(k, b) for k, b in udta if k != b"tmfm"] + [(b"tmfm", M.box(b"tmfm", tmfm))]
         rep.boot_id_source = ms.boot_id_source
@@ -1214,6 +1293,9 @@ def repair_mp4(path, *, marker_boot_id: str | None = None, calibration=None, sid
     rep.case = case
     if tb is not None:
         _describe(tb, rep)
+    if case != "no_index":
+        rep.encryption = encryption(path, sc)
+        rep.encrypted = rep.encryption is not None
     if case == "ok":
         rep.ok = True
         return rep
@@ -1226,7 +1308,9 @@ def repair_mp4(path, *, marker_boot_id: str | None = None, calibration=None, sid
         rep.reason = str(e)
         return rep
     c = companions(path)
-    images = _sidecar_images(c, sidecars)
+    # an encrypted take: its sidecars are ciphertext -- never folded (a plaintext fold would undo the encryption,
+    # a ciphertext one is noise); tmfm gets no sidecar summaries, as the camera's own finalize does
+    images = {} if rep.encrypted else _sidecar_images(c, sidecars)
     _losses(rep, images, rep.video_frames)
     if marker_boot_id is None and c.marker is not None:
         marker_boot_id = read_marker(c.marker)
@@ -1340,9 +1424,9 @@ def repair_take(src, *, calibrations: dict | None = None, dry_run: bool = False,
     for p in mp4s:
         c = companions(p)
         side = [s for s in c.sidecars if s not in done]
-        if side:
+        if side and encryption(p) is None:       # (an encrypted take's sidecars are ciphertext: never touched)
             repair_sidecars(side, dry_run=dry_run)
-            done.update(side)
+        done.update(side)
         cal = None
         if calibrations:
             blob, _src = find_calibration(p, calibrations)

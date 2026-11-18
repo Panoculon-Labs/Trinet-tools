@@ -34,6 +34,15 @@ power cut (or a card pulled mid-take) leaves a recording:
   the camera's finish and power-cut states (`camera_finish`, `torn_tmf`,
   `make_power_cut_kit`). `mp4.stbl` takes extra boxes (sgpd / sbgp).
 - Spec for ports: [`docs/repair.md`](docs/repair.md).
+- Files the camera's own boot repair finished (firmware 0.5.14 and 0.5.16: truncated, old index
+  renamed, a `udta`-only index) are `ok` and never changed — tested by building and running the
+  camera's code (`tests/firmware.py`) and on vendored outputs of it
+  (`tests/fixtures/firmware_recovered`). 0.5.14's zero-filled tail after its index is harmless.
+- SD-encrypted takes (firmware 0.5.16: `<take>.tkey`, the clear key SEI, sidecars without their
+  magic) are seen (`repair.encryption`, `Report.encrypted`): their structure is repaired, sample
+  offsets kept for the decryptor; no metadata track is built and their sidecars are never touched.
+- `.tel` `record_count` is a u64 at offset 16 (docs/data_formats.md said u32); repairs and cuts
+  write 8 bytes.
 
 ## Unreleased — cut a recording to a segment (`scripts/cut_recording.py`)
 

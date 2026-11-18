@@ -256,11 +256,21 @@ def avc1_stsd_avcc() -> bytes:
     return M.fullbox(b"stsd", 0, 0, struct.pack(">I", 1), entry)
 
 
-def _video_sample(rng, size: int, key: bool) -> bytes:
-    """A length-prefixed NAL chain of exactly ``size`` bytes (SPS + PPS + IDR, or one P slice)."""
+KEY_SEI_UUID = b"TRINETSDENCKEYv1"
+# the clear key SEI an SD-encrypted camera puts before every keyframe (H.264 NAL 6, user_data_unregistered, 284 bytes
+# of payload: UUID + 01 | alg 2 | 00 00 | key_id(8) | wrapped(256)), as a length-prefixed NAL
+KEY_SEI = bytes((6, 5, 255, 284 - 255)) + KEY_SEI_UUID + bytes((1, 2, 0, 0)) + bytes(range(8)) + \
+    bytes((i * 37 + 11) % 251 + 1 for i in range(256)) + b"\x80"
+KEY_SEI_LEN = 4 + len(KEY_SEI)
+
+
+def _video_sample(rng, size: int, key: bool, encrypted: bool = False) -> bytes:
+    """A length-prefixed NAL chain of exactly ``size`` bytes (SPS + PPS [+ key SEI] + IDR, or one P slice)."""
     out = b""
     if key:
         out = struct.pack(">I", len(SPS)) + SPS + struct.pack(">I", len(PPS)) + PPS
+        if encrypted:
+            out += struct.pack(">I", len(KEY_SEI)) + KEY_SEI
     rest = size - len(out) - 4
     nal = bytes((0x65 if key else 0x41,)) + rng.integers(0, 255, rest - 1, dtype=np.uint8).tobytes()
     return out + struct.pack(">I", rest) + nal
@@ -311,33 +321,36 @@ def roll_sbgp(n: int) -> bytes:
 def write_fragmented_mp4(path: Path, n_frames: int, *, gop: int = 30, audio_rate: int = 48000, seed: int = 0,
                          video_ts: int = 15360, frame_dur: int = 512, clean_close: bool = True,
                          tfdt_gap: tuple[int, int] | None = None, sparse_gap: int = 0, sparse_after: int = 3,
-                         audio: bool = True) -> dict:
+                         audio: bool = True, v_size: tuple[int, int] = (800, 3000), key_size: int = 20000,
+                         a_size: tuple[int, int] = (200, 400), encrypted: bool = False) -> dict:
     """A recording as the camera's muxer leaves it before the clean finish: ftyp, a stub moov (the first
     GOP, chunked tables, mvex/trex; audio 'roll' sgpd/sbgp), the first GOP's mdat, then one moof + mdat
     per GOP (tfhd 0x39 explicit base, tfdt v1, trun 0x305 / 0x301), and ``mfra`` when the muxer closed
     (``clean_close``). Video samples are real NAL-unit chains (random payload); audio random bytes.
     ``tfdt_gap=(fragment, ticks)``: that fragment's video tfdt is later than its samples by ``ticks``
     (the previous sample must stretch). ``sparse_gap``: a ``free`` box of that many bytes (a sparse
-    hole) after fragment ``sparse_after``, so later offsets pass 4 GiB.
+    hole) after fragment ``sparse_after``, so later offsets pass 4 GiB. ``v_size`` / ``key_size`` /
+    ``a_size``: sample sizes (small ones make fixture-sized files). ``encrypted``: every keyframe
+    carries the camera's clear key SEI (UUID ``TRINETSDENCKEYv1``) as an SD-encrypted take does.
     Returns the expected tables (offsets, sizes, durations, sync) and the box layout."""
     rng = np.random.default_rng(seed)
-    v_sizes = rng.integers(800, 3000, n_frames).astype(np.int64)
+    v_sizes = rng.integers(v_size[0], v_size[1], n_frames).astype(np.int64)
     v_sync = np.zeros(n_frames, bool)
     v_sync[::gop] = True
-    v_sizes[v_sync] += 20000
+    v_sizes[v_sync] += key_size + (KEY_SEI_LEN if encrypted else 0)
     v_dur = np.full(n_frames, frame_dur, np.int64)
     if n_frames > 9:
         v_dur[7] = 2 * frame_dur                       # an encoder timestamp jump, as on the cameras
     v_dts = np.concatenate(([0], np.cumsum(v_dur)[:-1]))
     v_secs = v_dur.sum() / video_ts
     n_audio = int(v_secs * audio_rate / 1024) + 2 if audio else 0
-    a_sizes = rng.integers(200, 400, n_audio).astype(np.int64)
+    a_sizes = rng.integers(a_size[0], a_size[1], n_audio).astype(np.int64)
     a_dur = np.full(n_audio, 1024, np.int64)
     jit = rng.random(n_audio) < 0.3
     a_dur[jit] += rng.choice([-1, 1], int(jit.sum()))   # the capture clock servo's +-1 tick jitter
     a_t = np.concatenate(([0], np.cumsum(a_dur)[:-1])) / audio_rate if n_audio else np.zeros(0)
     v_t = v_dts / video_ts
-    v_data = [_video_sample(rng, int(v_sizes[i]), bool(v_sync[i])) for i in range(n_frames)]
+    v_data = [_video_sample(rng, int(v_sizes[i]), bool(v_sync[i]), encrypted) for i in range(n_frames)]
     a_data = [rng.integers(0, 255, int(a_sizes[j]), dtype=np.uint8).tobytes() for j in range(n_audio)]
     keys = list(np.flatnonzero(v_sync)) + [n_frames]
     groups = [(keys[g], keys[g + 1]) for g in range(len(keys) - 1)]          # GOP frame ranges
@@ -576,8 +589,20 @@ STEREO_CALIBRATION = {  # a stereo head's rig calibration file, as the card carr
             "accelerometer_random_walk": 0.0002, "gyroscope_random_walk": 0.00002, "rate_hz": 400}}
 
 
+def tkey_bytes() -> bytes:
+    """A take's SD-encryption key file (``<base>.tkey``, 272 bytes): TKEY | 01 | alg 2 | 00 00 | key_id | wrapped."""
+    return b"TKEY" + bytes((1, 2, 0, 0)) + bytes(range(8)) + bytes((i * 53 + 7) % 256 for i in range(256))
+
+
+def encrypt_sidecar(path: Path, seed: int = 0) -> None:
+    """A sidecar as an SD-encrypted camera writes it: every byte (the magic too) under a keystream, size kept."""
+    data = np.frombuffer(Path(path).read_bytes(), np.uint8)
+    ks = np.random.default_rng(seed + 99).integers(0, 256, len(data), dtype=np.uint8)
+    Path(path).write_bytes((data ^ ks).tobytes())
+
+
 def make_power_cut_kit(root: Path, *, n_frames: int = 400, seed: int = 0, marker: bool = True,
-                       head_cut: int = 9000, wrist_left_cut: int | None = 5000) -> dict:
+                       head_cut: int = 9000, wrist_left_cut: int | None = 5000, encrypted: bool = False) -> dict:
     """``make_kit``'s wrist kit as a power cut leaves it: the stereo head never finished (both eyes
     fragmented: L cut ``head_cut`` bytes into its last fragment's data, R whole) with its
     ``<take>.inprogress`` marker (``boot_id=``); the left wrist fragmented and cut short, the right
@@ -592,7 +617,8 @@ def make_power_cut_kit(root: Path, *, n_frames: int = 400, seed: int = 0, marker
         for k, v in enumerate(vids):
             p = cam.folder / v
             exp = write_fragmented_mp4(p, cam.n_frames, audio_rate=44100 if cam.stereo else 48000,
-                                       seed=seed + 31 * k + len(name), clean_close=not (name == "left"))
+                                       seed=seed + 31 * k + len(name), clean_close=not (name == "left"),
+                                       encrypted=encrypted)
             cut = head_cut if (cam.stereo and v.endswith("_L.mp4")) else wrist_left_cut if name == "left" else None
             if cut:
                 lay = exp["layout"]
@@ -605,4 +631,9 @@ def make_power_cut_kit(root: Path, *, n_frames: int = 400, seed: int = 0, marker
         for side in (cam.folder / f"{cam.base}.imu",):
             with open(side, "ab") as f:
                 f.write(bytes(37))                     # a partial last record (never synced)
+        if encrypted:                                  # one key file per take; every sidecar is ciphertext
+            (cam.folder / f"{cam.base}.tkey").write_bytes(tkey_bytes())
+            for i, side in enumerate(sorted(cam.folder.glob(f"{cam.base}*"))):
+                if side.suffix in (".vts", ".imu", ".tel"):
+                    encrypt_sidecar(side, seed + i)
     return {"cams": cams, "boot_id": boot, "expected": expected}

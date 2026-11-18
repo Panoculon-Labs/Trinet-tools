@@ -262,7 +262,7 @@ questions with device temperature. A 32-byte header followed by 24-byte records.
 | 0      | 8    | char[8] | magic        | ASCII `"TRTEL01"` (NUL-padded)       |
 | 8      | 4    | uint32  | version      | 1                                    |
 | 12     | 4    | uint32  | header_size  | 32                                   |
-| 16     | 4    | uint32  | record_count | number of records (also derivable from file size) |
+| 16     | 8    | uint64  | record_count | number of records, written when the camera closes the file (0 after a power cut; derive it from the file size) |
 | 24     | 8    | bytes   | device_id    | first 8 bytes of the camera's device ID (zero if unknown) |
 
 ### Record (24 bytes, repeated)

@@ -76,13 +76,24 @@ tail `[offset + hdr, file size)`.
 | --- | --- |
 | `no_index` | no stub, final or index — nothing indexes the media. **Not repairable.** |
 | `header_only` | the rebuilt tables (step 3) hold no sample at all. **Not repairable.** |
-| `ok` | an index (no fragments) and no torn tail and no sample dropped; or a final that agrees (step 4) with the rebuild, no live moof, the stub renamed, no live `mfra`, no `old_moov`, no torn tail |
+| `ok` | an index (no fragments) and no torn tail and no sample dropped; or a final that agrees (step 4) with the rebuild, no live moof, the stub renamed (or no stub), no live `mfra`, no `old_moov`, and no torn tail — except a **harmless tail** after the final (below) |
 | `interrupted` | a final exists but the file is not `ok` (renames unfinished, or the final does not agree: the old firmware's doubled index) |
 | `cut_short` | no final, the tail is torn (`past_eof` / `partial_header` / `garbage`); an index file whose samples run past the end of the file |
 | `fragmented` | no final, no torn tail |
 
 `open_ended` is not "torn" (it is a valid box); it only matters when something is
 appended (step 7.1).
+
+**Harmless tail** (`harmless_tail`): a `garbage` or `partial_header` tail that starts at or
+after the end of the final, at most 64 MiB long, whose bytes are all zero once every `free`
+4CC is taken out. The camera's 0.5.14 boot repair leaves exactly that: it truncates the file at
+the last fragment, appends its index, and then still renames the cut-off `mfra` (a 4-byte
+write past the new end: a hole ending in `free`). Players read past it, so the file is `ok`
+and left untouched. Every file the camera's boot repair (0.5.14, 0.5.16) makes classifies
+`ok` (tested by running the camera's own code: `tests/firmware.py`,
+`tests/test_firmware_repaired.py`), except 0.5.14's output for a cut 1-7 bytes into a box
+header (it left those bytes in front of its index: no reader can walk the file), which is
+`cut_short` and repaired here.
 
 ## 3. Sample tables (`sample_tables`) — the part a port must match
 
@@ -249,8 +260,8 @@ and tables that fail section 5.
 samples 44/76/80 bytes for v1/v2/v3+), `.tel` (header 32, records 24): cut to header +
 whole records; then, from the end, records are dropped while the record is all zero, or
 its timestamp (`.vts` bytes 4–11, others 0–7) is 0, below the running maximum of the
-records before it, or more than 60 s after it. `.tel` `record_count` (offset 16) is set to
-the records kept. A `.vts` whose `SKEW_VALID` flag (`0x0008`) was never stamped keeps its
+records before it, or more than 60 s after it. `.tel` `record_count` (**u64 LE at offset
+16**, `thermal_telemetry.c`; device id 8 bytes at 24) is set to the records kept. A `.vts` whose `SKEW_VALID` flag (`0x0008`) was never stamped keeps its
 skew as is (`skew_unknown`): the offset, quality and per-frame offsets are right from
 the first frame. Stale first `.vts` entries (equal times) are kept.
 
@@ -269,19 +280,53 @@ the last kept frame), `seconds_lost` (the end of the sidecars — frame times, m
 minus the last kept frame, on the camera's clock; a cleanly closed muxer still shows the
 IMU's natural lead, ~0.7 s on sample 1), `dropped_samples`, `torn_box_bytes`, `tmf`
 (`built` / `kept` / `none`), `calibration` (where `tmfc` came from), `boot_id_source`,
-`audio_snapped`, `timeline_fixes`, `actions` (what was written).
+`audio_snapped`, `timeline_fixes`, `encrypted` / `encryption`, `actions` (what was written).
+
+## SD-card encryption (firmware 0.5.16, Trinet `docs/sd_encryption.md`)
+
+An encrypted take has a `<base>.tkey` key file (272 bytes, magic `TKEY`; stereo: one per take,
+the base without `_L`/`_R`); video slices and SEI are ciphertext (parameter sets — H.264 types
+7-13 and 15, H.265 32-38 — stay clear, NAL lengths and headers too), a clear key SEI
+(user_data_unregistered, UUID `TRINETSDENCKEYv1`) precedes every keyframe, AAC frames are
+XORed, and the sidecars are encrypted from their first byte (their magic is unreadable). The MP4
+structure is in the clear. `encryption(mp4)` says why a take is encrypted: `tkey` (the key file
+is beside it), `key_sei` (the UUID is in its first video sample), `sidecars` (a `.vts` / `.imu` /
+`.tel` at least a header long without its magic); `Report.encrypted` / `.encryption`.
+
+For an encrypted take the structure repair runs as for any other (sample offsets are kept, and
+the decryptor needs them: it decrypts samples in place), but: no TMF track is built (a fold of
+ciphertext is noise, a plaintext one would undo the encryption — the camera's own finalize is
+udta-only too), `tmfm` gets no sidecar summaries (identity from the `.json` sidecar, the names
+and the marker only; `"repair": {"encrypted": true}`), and no sidecar is ever touched
+(`repair_sidecars` skips any sidecar with a `.tkey` beside it, and one without its magic is never
+read as records). The NAL-chain tail check still works (lengths and headers are clear).
+
+## Out of scope
+
+`.wav` header repair (the stereo audio sidecar), and the legacy `-c` part directories
+(`recording<S>_<G>/partNNN.*`): not handled here.
 
 ## Differences from the camera's own boot-time repair (`mp4_flatten_recover`)
 
-* A torn last box is closed, not truncated, and a torn TMF `mdat` after `mfra` keeps the
-  last real fragment (the firmware's trim — `mp4_flatten.c:911-944` — drops the moof
-  before a torn `mdat` even when that `mdat` is not the moof's: sample 1 would lose its
-  last second).
-* An appended final moov is checked against the fragments; the firmware's interrupted
-  path (`:973-1002`) keeps whatever final it finds, so a doubled index stays doubled.
-* Samples of a cut-off fragment are kept up to the last whole one (the firmware drops the
-  fragment); unwritten data at the end is found by the NAL-chain check.
-* The timed TMF track is built here (the boot sweep folds `udta` only).
+Firmware 0.5.16 (`rel/0.5.16-*`, `project/app/trinet_imu_recorder/mp4_flatten.c`):
+
+* Torn tail (`:912-959`): 0.5.16 fixed the flaw of 0.5.14 and earlier (the trim dropped the
+  last real fragment along with a torn `mdat` that followed `mfra` — on sample 1, 4290 of
+  4291 frames): it now drops a fragment only for its OWN torn `mdat`, and trims a 1-7 byte
+  partial header too. But it **truncates** (`ftruncate`); this repair closes the torn box at
+  the end of the file and keeps every byte, and it keeps the whole frames of a cut-off fragment
+  (the firmware drops that fragment).
+* Interrupted (`:999-1049`): the firmware finishes the renames and keeps the trailing moov it
+  finds without checking it; this repair checks an appended moov against the fragments and
+  rebuilds when they disagree. (The doubled index that check guards against — an old
+  firmware's re-run — was not reproduced on 0.5.16: Trinet `docs/plan_0.5.17.md:186-189`.)
+* Recover (`:1394-1455`): the boot sweep writes `udta` only (`tmfm` / `tmfc`) and **never a
+  `tmfd` track**; this repair builds the timed TMF track from the sidecars (unless the take is
+  encrypted).
+* Unwritten data at the end is found by the NAL-chain check (the firmware trusts the file size).
+
+What the camera's boot repair leaves (both versions: truncated file, stub / moofs / `mfra`
+renamed `free`, a `udta`-only final moov) is a finished file here: `ok`, never changed.
 
 ## Sample 1, the real case
 
@@ -290,4 +335,6 @@ IMU's natural lead, ~0.7 s on sample 1), `dropped_samples`, `torn_box_bytes`, `t
 bytes with 607 324 present. Repaired: `cut_short`, all 143 fragments, 4291 frames (=
 `.vts`, = the ffmpeg re-mux), nothing dropped; the TMF `mdat` built from the sidecars is
 4 897 224 bytes and its first 607 324 bytes equal the camera's; PyAV decodes all 4291
-frames, first and last equal to the re-mux's; ~0.2 s on a laptop.
+frames, first and last equal to the re-mux's; ~0.2 s on a laptop. The camera's own boot repair of
+the same file: 0.5.14 keeps 4290 frames (it drops the last fragment), 0.5.16 all 4291; both
+results classify `ok` here and are left as they are.
