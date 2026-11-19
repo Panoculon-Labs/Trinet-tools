@@ -831,11 +831,13 @@ def _imu_rows(dev: Device):
     n = (dev.imu.stat().st_size - IMU_HEADER) // ss
     if n <= 0:
         return
-    mm = np.memmap(dev.imu, dtype=np.uint8, mode="r", offset=IMU_HEADER, shape=(n * ss,))
-    for a in range(0, n, IMU_BLOCK):
-        b = min(a + IMU_BLOCK, n)
-        yield a, np.array(mm[a * ss:b * ss]).reshape(b - a, ss)
-    del mm
+    with open(dev.imu, "rb", buffering=0) as f:       # (read block by block: memory stays the same for any length)
+        for a in range(0, n, IMU_BLOCK):
+            b = min(a + IMU_BLOCK, n)
+            raw = os.pread(f.fileno(), (b - a) * ss, IMU_HEADER + a * ss)
+            if len(raw) != (b - a) * ss:
+                return
+            yield a, np.frombuffer(raw, np.uint8).reshape(b - a, ss)
 
 
 def _in_window(t: np.ndarray, w0, w1) -> np.ndarray:
