@@ -1,60 +1,78 @@
-"""Convert a Trinet recording (mono or stereo, global or rolling shutter) to MCAP.
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Panoculon Labs. Part of the Trinet toolkit.
+"""Convert a Trinet recording - one camera (mono or stereo) or a wrist kit, whole or a time window - to MCAP.
 
-The output is a single ``.mcap`` file with ROS 2 messages (CDR encoding), so it
-opens directly in Foxglove and can be replayed with ROS 2 tooling
-(``ros2 bag play`` with the MCAP storage plugin).
+The file holds ROS 2 messages (CDR), so it opens in Foxglove and replays with ROS 2 tools; its exact bytes are
+specified in ``docs/mcap.md`` ("trinet-mcap/1"), so Studio's browser writes the same file from the same inputs.
 
-Video is copied, not re-encoded: every frame of the camera's H.264 or H.265
-stream becomes one ``foxglove_msgs/msg/CompressedVideo`` message. Frame times
-come from the ``.vts`` sidecar (exposure-centre, device clock), never from the
-MP4's presentation timestamps.
+    from trinet_tools.mcap_export import export_files
+    report = export_files(["take_folder/"], "out.mcap")                       # every camera of a kit
+    report = export_files(files, "split001.mcap", t0_ns=t0, t1_ns=t1,           # a split, no cutting first
+                          roles={"cae8dabe": "head"}, calibration={"cae8dabe": "rig.json"})
 
-Topics::
+    python -m trinet_tools.mcap_export take_folder/ -o take.mcap [--t0-ns N --t1-ns N]
+    python -m trinet_tools.mcap_export oracle FILES... [--t0-ns N] [--t1-ns N] [-o OUT|-]   # the spec, exactly
 
-    /cam0/video          foxglove_msgs/msg/CompressedVideo   format "h264" | "h265"
-    /cam0/camera_info    sensor_msgs/msg/CameraInfo          every keyframe interval
-    /cam0/frame_info     trinet_msgs/msg/FrameInfo           per frame: exposure,
-                                                             readout, frame number
-    /cam1/...            (stereo only; cam0 = _L = scene-left, cam1 = _R)
-    /imu                 sensor_msgs/msg/Imu                 accel m/s^2, gyro rad/s
-    /imu/mag             sensor_msgs/msg/MagneticField       tesla (units with a
-                                                             live magnetometer)
-    /tf_static           tf2_msgs/msg/TFMessage              cam0->imu, cam0->cam1
+Topics (single camera / kit):
 
-Recording metadata (device, firmware, shutter type, calibration JSON) is
-written as MCAP metadata records named ``trinet`` and ``trinet_calibration``.
+    /cam0/video  /head/cam0/video  /wrist_left/video     foxglove_msgs/msg/CompressedVideo (h264 | h265)
+    .../camera_info                                      sensor_msgs/msg/CameraInfo, at every keyframe
+    .../frame_info                                       trinet_msgs/msg/FrameInfo, every frame
+    /imu  /head/imu  /wrist_left/imu                     sensor_msgs/msg/Imu
+    /imu/mag  /head/imu/mag ...                          sensor_msgs/msg/MagneticField (live magnetometer)
+    /tf_static                                           tf2_msgs/msg/TFMessage, one per device
 
-Inputs are found by base name. For a stereo take ``take0004``::
-
-    take0004_L.mp4 take0004_R.mp4 take0004_L.vts take0004_R.vts take0004.imu
-
-For a mono take ``rec_1``: ``rec_1.mp4 rec_1.vts rec_1.imu``. Any sidecar that is
-missing is recovered from the metadata embedded in the MP4, as is the
-calibration.
+Every time is on the take's master clock (the head camera's clock in a kit), in ns. Video is copied, never
+re-encoded: each frame's NAL units become one Annex B access unit (start codes instead of lengths; the parameter
+sets before a keyframe that has none), with no external tool. Pure Python + NumPy; memory stays constant (one open
+4 MiB chunk) whatever the length of the recording.
 """
 
 from __future__ import annotations
 
+import argparse
 import heapq
 import json
+import math
 import os
-import subprocess
-import tempfile
+import re
+import struct
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
 from . import calib_blob
-from .reader import (TIMING_FRAME_CENTERED, TIMING_PHASE_UNLOCKED, ImuData, VtsData, read_imu,
-                     read_vts)
-from .tmf import read_tmf
+from . import cut as CUT
+from . import mcap_writer as W
+from . import mp4 as M
+from .reader import read_vts
 
-# --------------------------------------------------------------------------
-# ROS 2 message definitions (concatenated msgdef format)
-# --------------------------------------------------------------------------
+NS = 1_000_000_000
+FORMAT = "trinet-mcap/1"
+KEY_SEI_UUID = b"TRINETSDENCKEYv1"
+CODECS = {b"avc1": "h264", b"avc3": "h264", b"hvc1": "h265", b"hev1": "h265"}
+ROLE_RANK = {"head": 0, "wrist_left": 1, "wrist_right": 2}
+ROLE_RE = re.compile(r"^[a-z0-9_]+$")
+IMU_HEADER = 64
+IMU_BLOCK = 8192             # IMU samples packed at a time
+TIMING_FRAME_CENTERED, TIMING_READOUT_VALID, TIMING_PHASE_UNLOCKED = 0x08, 0x04, 0x10
 
+S_VIDEO = "foxglove_msgs/msg/CompressedVideo"
+S_INFO = "sensor_msgs/msg/CameraInfo"
+S_FRAME = "trinet_msgs/msg/FrameInfo"
+S_IMU = "sensor_msgs/msg/Imu"
+S_MAG = "sensor_msgs/msg/MagneticField"
+S_TF = "tf2_msgs/msg/TFMessage"
+
+
+class ExportError(ValueError):
+    """A recording that cannot be exported as asked (the message is plain language)."""
+
+
+# --------------------------------------------------------------------------------------------- message definitions
 _SEP = "=" * 80 + "\n"
 _TIME = "MSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n"
 _HEADER = "MSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id\n"
@@ -67,35 +85,15 @@ def _msgdef(body: str, *deps: str) -> str:
 
 
 MSGDEFS = {
-    "foxglove_msgs/msg/CompressedVideo": _msgdef(
-        "builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n",
-        _TIME),
-    "sensor_msgs/msg/CameraInfo": _msgdef(
+    S_VIDEO: _msgdef("builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n", _TIME),
+    S_INFO: _msgdef(
         "std_msgs/Header header\nuint32 height\nuint32 width\nstring distortion_model\n"
         "float64[] d\nfloat64[9] k\nfloat64[9] r\nfloat64[12] p\nuint32 binning_x\n"
         "uint32 binning_y\nsensor_msgs/RegionOfInterest roi\n",
         _HEADER, _TIME,
         "MSG: sensor_msgs/RegionOfInterest\nuint32 x_offset\nuint32 y_offset\n"
         "uint32 height\nuint32 width\nbool do_rectify\n"),
-    "sensor_msgs/msg/Imu": _msgdef(
-        "std_msgs/Header header\ngeometry_msgs/Quaternion orientation\n"
-        "float64[9] orientation_covariance\ngeometry_msgs/Vector3 angular_velocity\n"
-        "float64[9] angular_velocity_covariance\ngeometry_msgs/Vector3 linear_acceleration\n"
-        "float64[9] linear_acceleration_covariance\n",
-        _HEADER, _TIME, _QUAT, _VEC3),
-    "sensor_msgs/msg/MagneticField": _msgdef(
-        "std_msgs/Header header\ngeometry_msgs/Vector3 magnetic_field\n"
-        "float64[9] magnetic_field_covariance\n",
-        _HEADER, _TIME, _VEC3),
-    "tf2_msgs/msg/TFMessage": _msgdef(
-        "geometry_msgs/TransformStamped[] transforms\n",
-        "MSG: geometry_msgs/TransformStamped\nstd_msgs/Header header\n"
-        "string child_frame_id\ngeometry_msgs/Transform transform\n",
-        _HEADER, _TIME,
-        "MSG: geometry_msgs/Transform\ngeometry_msgs/Vector3 translation\n"
-        "geometry_msgs/Quaternion rotation\n",
-        _VEC3, _QUAT),
-    "trinet_msgs/msg/FrameInfo": _msgdef(
+    S_FRAME: _msgdef(
         "# Per-frame timing for one camera. header.stamp is the frame time used on\n"
         "# /camN/video. For a rolling shutter, row r was exposed at\n"
         "#   header.stamp + (r - r_ref) * readout_time_us / height\n"
@@ -104,454 +102,1104 @@ MSGDEFS = {
         "uint32 readout_time_us\nbool rolling_shutter\nbool frame_centered\n"
         "bool phase_locked\nuint64 device_sof_ns\n",
         _HEADER, _TIME),
+    S_IMU: _msgdef(
+        "std_msgs/Header header\ngeometry_msgs/Quaternion orientation\n"
+        "float64[9] orientation_covariance\ngeometry_msgs/Vector3 angular_velocity\n"
+        "float64[9] angular_velocity_covariance\ngeometry_msgs/Vector3 linear_acceleration\n"
+        "float64[9] linear_acceleration_covariance\n",
+        _HEADER, _TIME, _QUAT, _VEC3),
+    S_MAG: _msgdef(
+        "std_msgs/Header header\ngeometry_msgs/Vector3 magnetic_field\n"
+        "float64[9] magnetic_field_covariance\n",
+        _HEADER, _TIME, _VEC3),
+    S_TF: _msgdef(
+        "geometry_msgs/TransformStamped[] transforms\n",
+        "MSG: geometry_msgs/TransformStamped\nstd_msgs/Header header\n"
+        "string child_frame_id\ngeometry_msgs/Transform transform\n",
+        _HEADER, _TIME,
+        "MSG: geometry_msgs/Transform\ngeometry_msgs/Vector3 translation\n"
+        "geometry_msgs/Quaternion rotation\n",
+        _VEC3, _QUAT),
 }
 
 
-def _stamp(ns: int) -> dict:
-    ns = int(ns)
-    return {"sec": ns // 1_000_000_000, "nanosec": ns % 1_000_000_000}
+# --------------------------------------------------------------------------------------------- times (spec 2.)
+def monotone(m: np.ndarray, carry: int = 0, start: int = 0) -> tuple[np.ndarray, int]:
+    """``s[0] = max(m[0], 0)``, ``s[j] = max(m[j], s[j-1] + 1)`` (spec 2.1), for a block whose first element has
+    global index ``start``; ``carry`` = the running max of ``s[j] - j`` before the block (0 at the start)."""
+    m = np.asarray(m, dtype=np.int64)
+    if not len(m):
+        return m, carry
+    idx = np.arange(start, start + len(m), dtype=np.int64)
+    a = np.maximum.accumulate(np.maximum(m - idx, np.int64(carry)))
+    return a + idx, int(a[-1])
 
 
-# --------------------------------------------------------------------------
-# Input discovery
-# --------------------------------------------------------------------------
+class ClockMap:
+    """Device clock -> master clock through a video's frames (spec 2.2)."""
 
-@dataclass
-class CameraInput:
-    name: str               # "cam0" / "cam1"
-    mp4: Path
-    vts: VtsData
-    codec: str = "h264"     # "h264" | "h265"
-    width: int = 0
-    height: int = 0
+    def __init__(self, local: np.ndarray, g: np.ndarray):
+        x, off = [], []
+        last = None
+        for t, gg in zip(local.tolist(), g.tolist()):
+            if t > 0 and (last is None or t > last):
+                x.append(t)
+                off.append(gg - t)
+                last = t
+        self.x = np.array(x, dtype=np.int64)
+        self.off = np.array(off, dtype=np.int64)
+
+    def offset(self, t: np.ndarray) -> np.ndarray:
+        t = np.asarray(t, dtype=np.int64)
+        x, off = self.x, self.off
+        if not len(x):
+            return np.zeros(len(t), np.int64)
+        out = np.empty(len(t), np.int64)
+        lo, hi = t <= x[0], t >= x[-1]
+        out[lo] = off[0]
+        out[hi & ~lo] = off[-1]
+        mid = ~(lo | hi)
+        if np.any(mid):
+            tm = t[mid]
+            j = np.searchsorted(x, tm, side="right") - 1
+            d_off = off[j + 1] - off[j]
+            dt = tm - x[j]
+            span = x[j + 1] - x[j]
+            big = (d_off != 0) & (np.abs(d_off) > (np.int64(1) << 62) // np.maximum(dt, 1))
+            r = off[j] + (d_off * np.where(big, 0, dt)) // span
+            if np.any(big):     # (exact integers where a 64-bit product could overflow)
+                for k in np.flatnonzero(big):
+                    r[k] = int(off[j[k]]) + (int(d_off[k]) * int(dt[k])) // int(span[k])
+            out[mid] = r
+        return out
+
+    def master(self, t: np.ndarray) -> np.ndarray:
+        t = np.asarray(t, dtype=np.int64)
+        return t + self.offset(t)
 
 
-@dataclass
-class Recording:
-    base: str
-    cameras: List[CameraInput]
-    imu: Optional[ImuData]
-    calibration: Optional[dict]          # normalised, see _normalise_calibration
-    meta: dict = field(default_factory=dict)
-    notes: List[str] = field(default_factory=list)
+# --------------------------------------------------------------------------------------------- video (spec 3.4)
+def _children(b: bytes, start: int, end: int):
+    o = start
+    while o + 8 <= end:
+        (sz,) = struct.unpack_from(">I", b, o)
+        if sz < 8 or o + sz > end:
+            break
+        yield b[o + 4:o + 8], o, sz
+        o += sz
 
 
-def _probe(mp4: Path) -> Tuple[str, int, int]:
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=codec_name,width,height", "-of", "json", str(mp4)],
-        check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
-    s = json.loads(out)["streams"][0]
-    codec = {"h264": "h264", "hevc": "h265"}.get(s["codec_name"])
-    if codec is None:
-        raise ValueError(f"{mp4.name}: unsupported video codec {s['codec_name']!r}")
-    return codec, int(s["width"]), int(s["height"])
+def codec_config(stsd: bytes) -> tuple[str, int, int, int, list[bytes], bytes]:
+    """(codec, width, height, NAL length size, parameter sets, sample entry fourcc) of a video ``stsd`` box."""
+    entry_size = struct.unpack_from(">I", stsd, 16)[0] if len(stsd) >= 20 else 0
+    entry = stsd[16:16 + entry_size]
+    fourcc = entry[4:8]
+    codec = CODECS.get(fourcc)
+    if codec is None or len(entry) < 86:
+        raise ExportError(f"the video codec ({fourcc.decode('latin1', 'replace')}) is not H.264 or H.265")
+    width, height = struct.unpack_from(">HH", entry, 32)
+    want = b"avcC" if codec == "h264" else b"hvcC"
+    cfg = None
+    for kind, o, sz in _children(entry, 86, len(entry)):
+        if kind == want:
+            cfg = entry[o + 8:o + sz]
+            break
+    if cfg is None:
+        return codec, width, height, 4, [], fourcc
+    ps: list[bytes] = []
+    if codec == "h264":
+        size = (cfg[4] & 3) + 1 if len(cfg) > 4 else 4
+        p = 6
+        if len(cfg) > 5:
+            for _ in range(cfg[5] & 0x1F):
+                if p + 2 > len(cfg):
+                    break
+                (n,) = struct.unpack_from(">H", cfg, p)
+                if p + 2 + n > len(cfg):
+                    p = len(cfg) + 1
+                    break
+                ps.append(bytes(cfg[p + 2:p + 2 + n]))
+                p += 2 + n
+            if p < len(cfg):
+                n_pps = cfg[p]
+                p += 1
+                for _ in range(n_pps):
+                    if p + 2 > len(cfg):
+                        break
+                    (n,) = struct.unpack_from(">H", cfg, p)
+                    if p + 2 + n > len(cfg):
+                        break
+                    ps.append(bytes(cfg[p + 2:p + 2 + n]))
+                    p += 2 + n
+    else:
+        size = (cfg[21] & 3) + 1 if len(cfg) > 21 else 4
+        p = 23
+        n_arrays = cfg[22] if len(cfg) > 22 else 0
+        stop = False
+        for _ in range(n_arrays):
+            if stop or p + 3 > len(cfg):
+                break
+            (count,) = struct.unpack_from(">H", cfg, p + 1)
+            p += 3
+            for _ in range(count):
+                if p + 2 > len(cfg):
+                    stop = True
+                    break
+                (n,) = struct.unpack_from(">H", cfg, p)
+                if p + 2 + n > len(cfg):
+                    stop = True
+                    break
+                ps.append(bytes(cfg[p + 2:p + 2 + n]))
+                p += 2 + n
+    return codec, width, height, size, ps, fourcc
 
 
-def _sidecar_or_embedded(path: Path, mp4: Path, kind: str, tmpdir: str, notes: list):
-    """Read a .vts/.imu sidecar, or rebuild it from the MP4's embedded track."""
-    if path.exists():
-        return read_vts(str(path)) if kind == "vts" else read_imu(str(path))
-    rec = read_tmf(mp4)
-    data = rec.vts_bytes() if kind == "vts" else rec.imu_bytes()
-    if not data:
+START = b"\x00\x00\x00\x01"
+_NEED = {"h264": {7, 8}, "h265": {32, 33, 34}}
+
+
+def nal_type(codec: str, nal: bytes) -> int:
+    return nal[0] & 0x1F if codec == "h264" else (nal[0] >> 1) & 0x3F
+
+
+def annexb(sample: bytes, size: int, codec: str, sync: bool, ps: list[bytes]) -> bytes:
+    """One MP4 sample (length-prefixed NAL units) as an Annex B access unit (spec 3.4)."""
+    nals = []
+    o, n_all = 0, len(sample)
+    mv = memoryview(sample)
+    while o + size <= n_all:
+        n = int.from_bytes(mv[o:o + size], "big")
+        o += size
+        nal = mv[o:min(o + n, n_all)]
+        o += n
+        if len(nal):
+            nals.append(nal)
+    if sync and ps:
+        have = {nal_type(codec, x) for x in nals}
+        if not _NEED[codec] <= have:
+            nals = [memoryview(p) for p in ps if p] + nals
+    parts = []
+    for x in nals:
+        parts.append(START)
+        parts.append(x)
+    return b"".join(parts)
+
+
+# --------------------------------------------------------------------------------------------- calibration (spec 4.)
+def _num(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    tmp = Path(tmpdir) / f"{mp4.stem}.{kind}"
-    tmp.write_bytes(data)
-    notes.append(f"{path.name} not found; used the copy embedded in {mp4.name}")
-    return read_vts(str(tmp)) if kind == "vts" else read_imu(str(tmp))
+    f = float(v)
+    return f if math.isfinite(f) else None
 
 
-def _rot_to_quat(R: np.ndarray) -> Tuple[float, float, float, float]:
-    """Rotation matrix -> quaternion (x, y, z, w)."""
-    from scipy.spatial.transform import Rotation
-    x, y, z, w = Rotation.from_matrix(np.asarray(R, dtype=float)).as_quat()
-    return float(x), float(y), float(z), float(w)
+def _matrix(v):
+    if not isinstance(v, list) or len(v) < 3:
+        return None
+    rows = []
+    for r in v[:3]:
+        if not isinstance(r, list) or len(r) < 4:
+            return None
+        vals = [_num(x) for x in r[:4]]
+        if any(x is None for x in vals):
+            return None
+        rows.append(vals)
+    return rows + [[0, 0, 0, 1]]
 
 
-def _normalise_calibration(raw: dict) -> dict:
-    """Accept an unpacked TBLC blob (v1 mono / v2 stereo) or a calibration.json
-    in the same shape, and return {cameras: [...], T_cam0_imu, T_cam1_cam0, imu}."""
-    if "cameras" in raw:                          # v2 blob / stereo JSON
-        cams = raw["cameras"]
-        out = {"cameras": cams, "T_cam0_imu": raw.get("T_cam0_imu"),
-               "T_cam1_cam0": raw.get("T_cam1_cam0"), "imu": raw.get("imu")}
-    else:                                          # v1 mono blob
-        ex = raw.get("extrinsics", {})
-        cams = [{"intrinsics": raw["intrinsics"],
-                 "timeshift_cam_imu_s": ex.get("timeshift_cam_imu_s", 0.0),
-                 "reprojection_rms_px": raw.get("quality", {}).get("reprojection_rms_px")}]
-        out = {"cameras": cams,
-               "T_cam0_imu": ex.get("T_cam_imu") if ex.get("valid", True) else None,
-               "T_cam1_cam0": None, "imu": raw.get("imu")}
+def _camera(intr, timeshift) -> dict | None:
+    if not isinstance(intr, dict):
+        return None
+    model = intr.get("model", "radtan")
+    if not isinstance(model, str):
+        return None
+    size = intr.get("image_size")
+    if not isinstance(size, list) or len(size) != 2:
+        return None
+    wh = []
+    for s in size:
+        f = _num(s)
+        if f is None or f < 0 or f != int(f):
+            return None
+        wh.append(int(f))
+    vals = {k: _num(intr.get(k)) for k in ("fx", "fy", "cx", "cy")}
+    if any(v is None for v in vals.values()):
+        return None
+    dist = intr.get("distortion", [])
+    if not isinstance(dist, list) or any(_num(x) is None for x in dist):
+        return None
+    return {"model": model, "image_size": wh, "fx": vals["fx"], "fy": vals["fy"], "cx": vals["cx"],
+            "cy": vals["cy"], "distortion": [float(x) for x in dist], "timeshift_cam_imu_s": _num(timeshift)}
+
+
+def normalise_calibration(obj) -> dict | None:
+    """The normalised calibration of a parsed calibration JSON object or an unpacked TBLC blob (spec 4.), None when
+    it is not one."""
+    if not isinstance(obj, dict):
+        return None
+    cams = []
+    ext = obj.get("extrinsics") if isinstance(obj.get("extrinsics"), dict) else {}
+    if isinstance(obj.get("cameras"), list):
+        for c in obj["cameras"]:
+            cam = _camera(c.get("intrinsics") if isinstance(c, dict) else None,
+                          c.get("timeshift_cam_imu_s") if isinstance(c, dict) else None)
+            if cam is None:
+                return None
+            cams.append(cam)
+    elif isinstance(obj.get("intrinsics"), dict):
+        ts = obj["timeshift_cam_imu_s"] if "timeshift_cam_imu_s" in obj else ext.get("timeshift_cam_imu_s")
+        cam = _camera(obj["intrinsics"], ts)
+        if cam is None:
+            return None
+        cams.append(cam)
+    if not cams:
+        return None
+    if "T_cam0_imu" in obj:
+        t_ci = _matrix(obj["T_cam0_imu"])
+    elif "T_cam_imu" in obj:
+        t_ci = _matrix(obj["T_cam_imu"])
+    elif "T_cam_imu" in ext and ext.get("valid") is not False:
+        t_ci = _matrix(ext["T_cam_imu"])
+    else:
+        t_ci = None
+    t_10 = _matrix(obj.get("T_cam1_cam0"))
+    imu = None
+    if isinstance(obj.get("imu"), dict):
+        im = obj["imu"]
+        nm = im.get("noise_model") if isinstance(im.get("noise_model"), dict) else {}
+        imu = {}
+        for k in ("gyro_noise_density", "accel_noise_density", "gyro_random_walk", "accel_random_walk"):
+            v = _num(im.get(k))
+            imu[k] = v if v is not None else _num(nm.get(k))
+    return {"cameras": cams, "T_cam0_imu": t_ci, "T_cam1_cam0": t_10, "imu": imu}
+
+
+def read_calibration_file(path) -> tuple[dict | None, str | None]:
+    """(normalised calibration, file text) of a calibration JSON file; (None, None) when it is not one."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None, None
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        text = raw.decode("utf-8")
+        obj = json.loads(text)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, None
+    return normalise_calibration(obj), text
+
+
+def blob_calibration(blob: bytes | None) -> dict | None:
+    if not blob or len(blob) not in (calib_blob.BLOB_SIZE, calib_blob.BLOB_SIZE_V2) or blob[:4] != b"TBLC":
+        return None
+    try:
+        return normalise_calibration(calib_blob.unpack(bytes(blob)))
+    except (ValueError, struct.error):
+        return None
+
+
+# --------------------------------------------------------------------------------------------- the plan
+@dataclass
+class Video:
+    files: CUT.VideoFiles
+    index: int                          # 0 = _L / mono, 1 = _R
+    movie: M.Movie
+    track: M.Track
+    codec: str
+    width: int
+    height: int
+    nal_size: int
+    ps: list[bytes]
+    local: np.ndarray                   # device clock per frame
+    g: np.ndarray                       # master clock per frame (spec 2.1; + the legacy timeshift option)
+    g_clock: np.ndarray                 # master clock per frame (the device -> master map, never shifted)
+    s: np.ndarray                       # stamps
+    nf: int
+    k0: int = 0
+    k1: int = 0
+    frame_numbers: np.ndarray | None = None
+    exposure: np.ndarray | None = None
+    readout: np.ndarray | None = None
+    flags: np.ndarray | None = None
+    shutter: str = "unknown"
+    readout_us: int = 0
+    centered: bool = False
+    vts_header: object = None
+    topic: str = ""
+    frame_id: str = ""
+
+    @property
+    def frames(self) -> int:
+        return max(self.k1 - self.k0, 0)
+
+    @property
+    def sync(self) -> np.ndarray:
+        s = self.track.sync
+        return np.ones(self.track.n, bool) if s is None else s
+
+
+@dataclass
+class Device:
+    cam: CUT.CameraFiles
+    role: str
+    videos: list[Video]
+    stereo: bool
+    imu: Path | None = None
+    imu_version: int = 0
+    imu_rate: int = 0
+    imu_flags: int = 0
+    imu_device_id: bytes = b""
+    mag: bool = False
+    calib: dict | None = None
+    calib_source: str = "none"          # file | embedded | none
+    calib_file: Path | None = None
+    calib_text: str | None = None
+    meta: dict | None = None            # the first video's tmfm JSON
+    prefix: str = ""                    # "" (single) / "/<role>"
+    imu_frame: str = "imu"
+    clock: ClockMap | None = None
+
+    @property
+    def tag(self) -> str | None:
+        return self.cam.device_tag
+
+    def cam_frame(self, c: int) -> str:
+        return f"{self.prefix[1:]}/cam{c}" if self.prefix else f"cam{c}"
+
+
+@dataclass
+class Plan:
+    devices: list[Device]
+    kit: bool
+    t0: int | None
+    t1: int | None
+    w0: int | None = None
+    w1: int | None = None
+    local_clock: bool = False
+    notes: list[str] = field(default_factory=list)
+
+
+def _lookup(d: dict | None, dev: CUT.CameraFiles):
+    if not d:
+        return None
+    for k in (dev.device_tag, dev.base):
+        if k and k in d:
+            return d[k]
+    return None
+
+
+def _encrypted(vf: CUT.VideoFiles, cam: CUT.CameraFiles, movie: M.Movie, track: M.Track) -> bool:
+    m = re.match(r"^(?P<base>.+)_[LR]$", vf.mp4.stem)
+    for stem in {vf.mp4.stem, m.group("base") if m else vf.mp4.stem, cam.base}:
+        if (vf.mp4.parent / f"{stem}.tkey").exists():
+            return True
+    if track.n:
+        with open(vf.mp4, "rb") as f:
+            f.seek(int(track.offsets[0]))
+            if KEY_SEI_UUID in f.read(min(int(track.sizes[0]), 1 << 20)):
+                return True
+    for p, magic in ((vf.vts, b"TRIVTS01"), (cam.imu, b"TRIMU001")):
+        if p is not None:
+            with open(p, "rb") as f:
+                head = f.read(8)
+            if len(head) == 8 and head != magic:
+                return True
+    return False
+
+
+def _shutter(v: Video) -> None:
+    ro, fl = v.readout, v.flags
+    if ro is not None and len(ro) and np.any(ro > 0):
+        v.shutter = "rolling"
+        v.readout_us = int(ro[np.flatnonzero(ro > 0)[0]])
+        v.centered = bool(int(fl[0]) & TIMING_FRAME_CENTERED) if fl is not None and len(fl) else False
+    elif fl is not None and len(fl) and int(fl[0]) & TIMING_READOUT_VALID and ro is not None and np.all(ro == 0):
+        v.shutter = "global"
+
+
+def _plan_video(vf: CUT.VideoFiles, cam: CUT.CameraFiles, index: int, t0, t1, local_clock: bool,
+                timeshift_ns: int = 0) -> Video:
+    name = vf.mp4.name
+    try:
+        movie = M.read_movie(vf.mp4)
+    except M.Mp4Error as e:
+        raise ExportError(str(e)) from None
+    vids = [t for t in movie.tracks if t.handler == b"vide"]
+    if len(vids) != 1:
+        raise ExportError(f"{name}: expected one video track, found {len(vids)}")
+    tr = vids[0]
+    if tr.has_composition_offsets:
+        raise ExportError(f"{name}: the video uses B-frames (reordered frames), which MCAP players can't show")
+    if _encrypted(vf, cam, movie, tr):
+        raise ExportError(f"{name}: this recording is encrypted by the camera; decrypt it first")
+    try:
+        codec, w, h, size, ps, _fourcc = codec_config(tr.stsd)
+    except ExportError as e:
+        raise ExportError(f"{name}: {e}") from None
+    if vf.vts is None:
+        raise ExportError(f"{name}: its frame-time file (.vts) is missing")
+    try:
+        vd = read_vts(str(vf.vts))
+    except (ValueError, OSError, struct.error) as e:
+        raise ExportError(f"{vf.vts.name}: the frame-time file can't be read ({e})") from None
+    local = vd.best_timestamps_ns.astype(np.int64)
+    g_clock = local.copy() if local_clock else vd.global_sof_ns().astype(np.int64)
+    g = g_clock + np.int64(timeshift_ns) if timeshift_ns else g_clock
+    nf = min(tr.n, len(g))
+    s, _ = monotone(g)
+    v = Video(vf, index, movie, tr, codec, int(w), int(h), size, ps, local, g, g_clock, s, nf,
+              frame_numbers=vd.frame_numbers, exposure=vd.exposure_us, readout=vd.readout_time_us,
+              flags=vd.timing_flags, vts_header=vd.header)
+    _shutter(v)
+    if nf == 0:
+        return v
+    if t0 is None and t1 is None:
+        v.k0, v.k1 = 0, nf
+        return v
+    lo = -(1 << 63) if t0 is None else int(t0)
+    hi = (1 << 63) - 1 if t1 is None else int(t1)
+    run = np.maximum.accumulate(g[:nf])
+    keys = np.flatnonzero(v.sync[:nf])
+    if not len(keys):
+        raise ExportError(f"{name}: the video has no keyframe")
+    before = keys[run[keys] <= lo]
+    k0 = int(before[-1]) if len(before) else int(keys[0])
+    k1 = int(np.searchsorted(run, hi, side="left"))
+    if int(np.searchsorted(run, lo, side="left")) >= k1:
+        return v
+    v.k0, v.k1 = k0, max(k1, k0)
+    return v
+
+
+def _roles(cams: list[CUT.CameraFiles], roles: dict | None) -> list[str]:
+    out: list[str | None] = []
+    for cam in cams:
+        r = _lookup(roles, cam)
+        if r is None:
+            folder = cam.videos[0].mp4.parent.name.lower()
+            r = "head" if "head" in folder else "wrist_left" if "left" in folder else \
+                "wrist_right" if "right" in folder else None
+        out.append(r)
+    n = 0
+    for i, cam in enumerate(cams):
+        if out[i] is None:
+            stereo = any(v.eye for v in cam.videos)
+            if stereo and "head" not in out:
+                out[i] = "head"
+            else:
+                n += 1
+                out[i] = f"camera_{cam.device_tag}" if cam.device_tag else f"camera_{n}"
+    for r in out:
+        if not ROLE_RE.match(r):
+            raise ExportError(f"the camera role {r!r} is not a name of lower-case letters, digits and _")
+    for r in out:
+        if out.count(r) > 1:
+            raise ExportError(f"two cameras have the role {r}")
     return out
 
 
-def discover(path: str, calibration_json: Optional[str] = None) -> Recording:
-    """Find a recording's files from any of its paths (an MP4, a sidecar, or
-    the directory + base name, e.g. ``/data/take0004``)."""
-    p = Path(path)
-    stem = p.stem if p.suffix else p.name
-    folder = p.parent if p.suffix or not p.is_dir() else p
-    if p.is_dir():
-        raise ValueError("pass a recording (e.g. dir/take0004 or dir/take0004_L.mp4), not a directory")
-    base = stem[:-2] if stem.endswith(("_L", "_R")) else stem
-    notes: List[str] = []
-    tmpdir = tempfile.mkdtemp(prefix="trinet_mcap_")
+def _read_imu_header(dev: Device) -> None:
+    p = dev.cam.imu
+    if p is None:
+        return
+    with open(p, "rb") as f:
+        h = f.read(IMU_HEADER)
+    if len(h) < IMU_HEADER or h[:8] != b"TRIMU001":
+        return
+    dev.imu = p
+    dev.imu_version, dev.imu_rate = struct.unpack_from("<II", h, 8)
+    dev.imu_flags = struct.unpack_from("<I", h, 36)[0]
+    dev.imu_device_id = h[40:56]
+    dev.mag = dev.imu_version >= 5 and bool(dev.imu_flags & 0x2)
 
-    have = [suf for suf in ("_L", "_R") if (folder / f"{base}{suf}.mp4").exists()]
-    if len(have) == 2:
-        eyes = [("cam0", "_L"), ("cam1", "_R")]
-    elif have:                                     # one eye of a stereo take
-        eyes = [("cam0", have[0])]
-        notes.append(f"only {base}{have[0]}.mp4 found; writing a single camera")
-    else:
-        eyes = [("cam0", "")]
-    cams: List[CameraInput] = []
-    for name, suf in eyes:
-        mp4 = folder / f"{base}{suf}.mp4"
-        if not mp4.exists():
-            raise FileNotFoundError(mp4)
-        vts = _sidecar_or_embedded(folder / f"{base}{suf}.vts", mp4, "vts", tmpdir, notes)
-        if vts is None:
-            raise ValueError(f"{mp4.name}: no .vts sidecar and no embedded frame timestamps")
-        codec, w, h = _probe(mp4)
-        cams.append(CameraInput(name=name, mp4=mp4, vts=vts, codec=codec, width=w, height=h))
 
-    imu = _sidecar_or_embedded(folder / f"{base}.imu", cams[0].mp4, "imu", tmpdir, notes)
-    if imu is None:
-        notes.append("no IMU data found; /imu is omitted")
+def _calibrate(dev: Device, calibration: dict | None) -> None:
+    need = 2 if dev.stereo else 1
+    explicit = _lookup(calibration, dev.cam)
+    if explicit is not None:
+        cal, text = read_calibration_file(explicit)
+        if cal is None:
+            raise ExportError(f"{Path(explicit).name}: not a calibration file this tool can read")
+        dev.calib, dev.calib_source, dev.calib_file, dev.calib_text = cal, "file", Path(explicit), text
+        return
+    for p in dev.cam.extras:
+        cal, text = read_calibration_file(p)
+        if cal is not None and len(cal["cameras"]) >= need:
+            dev.calib, dev.calib_source, dev.calib_file, dev.calib_text = cal, "file", p, text
+            return
+    cal = blob_calibration(dev.videos[0].movie.udta(b"tmfc"))
+    if cal is not None:
+        dev.calib, dev.calib_source = cal, "embedded"
 
-    rec_meta = {}
-    calib = None
+
+def _tmfm(movie: M.Movie) -> dict | None:
+    raw = movie.udta(b"tmfm")
+    if not raw:
+        return None
     try:
-        tmf = read_tmf(cams[0].mp4)
-        rec_meta = tmf.meta or {}
-        if tmf.calib_blob:
-            calib = _normalise_calibration(calib_blob.unpack(tmf.calib_blob))
-    except Exception as e:                        # older files carry no metadata track
-        notes.append(f"no embedded metadata in {cams[0].mp4.name} ({e})")
-    if calibration_json:
-        calib = _normalise_calibration(json.loads(Path(calibration_json).read_text()))
-        notes.append(f"calibration from {calibration_json}")
-    elif calib is None:
-        notes.append("no calibration found; /camN/camera_info and /tf_static are omitted")
-    return Recording(base=base, cameras=cams, imu=imu, calibration=calib,
-                     meta=rec_meta, notes=notes)
+        d = json.loads(bytes(raw).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return d if isinstance(d, dict) else None
 
 
-# --------------------------------------------------------------------------
-# Video: split the elementary stream into one access unit per frame
-# --------------------------------------------------------------------------
+def plan(files, t0_ns: int | None = None, t1_ns: int | None = None, roles: dict | None = None,
+         calibration: dict | None = None, *, local_clock: bool = False, apply_timeshift: bool = False) -> Plan:
+    """What an export of these files holds (spec 1.-4.). ``files``: a folder (searched recursively), a path or a
+    list of paths."""
+    if t0_ns is not None and t1_ns is not None and int(t1_ns) <= int(t0_ns):
+        raise ExportError("the window ends before it starts")
+    if isinstance(files, (str, os.PathLike)):
+        files = [files]
+    paths: list[Path] = []
+    for p in files:
+        p = Path(p)
+        if p.is_dir():
+            paths += sorted(q for q in p.rglob("*") if q.is_file())
+        else:
+            paths.append(p)
+    cams = CUT.group_files(paths)
+    if not cams:
+        raise ExportError("no Trinet recording found (no .mp4 with its .vts)")
+    role_names = _roles(cams, roles)
+    devs = []
+    for cam, role in zip(cams, role_names):
+        stereo = any(v.eye for v in cam.videos)
+        dev = Device(cam, role, [], stereo)
+        devs.append(dev)
+    devs.sort(key=lambda d: (ROLE_RANK.get(d.role, 3), d.role.encode()))
+    kit = len(devs) > 1
+    for dev in devs:
+        dev.prefix = f"/{dev.role}" if kit else ""
+        dev.imu_frame = f"{dev.role}/imu" if kit else "imu"
+        # timeshift (legacy option, not in the spec): the camera's calibrated shift, t_imu = t_cam + ts
+        for vf in dev.cam.videos:
+            idx = 1 if vf.eye == "R" else 0
+            dev.videos.append(_plan_video(vf, dev.cam, idx, t0_ns, t1_ns, local_clock))
+        _read_imu_header(dev)
+        _calibrate(dev, calibration)
+        if apply_timeshift and dev.calib:
+            for i, vf in enumerate(dev.cam.videos):
+                cams_cal = dev.calib["cameras"]
+                c = dev.videos[i].index
+                ts = cams_cal[c]["timeshift_cam_imu_s"] if c < len(cams_cal) else None
+                if ts:
+                    dev.videos[i] = _plan_video(vf, dev.cam, c, t0_ns, t1_ns, local_clock,
+                                                math.floor(ts * 1e9 + 0.5))
+        dev.meta = _tmfm(dev.videos[0].movie)
+        dev.clock = ClockMap(dev.videos[0].local, dev.videos[0].g_clock)
+        for v in dev.videos:
+            base = (f"{dev.prefix}/cam{v.index}" if dev.stereo else dev.prefix) if kit else f"/cam{v.index}"
+            v.topic = base
+            v.frame_id = dev.cam_frame(v.index)
+    out = Plan(devs, kit, None if t0_ns is None else int(t0_ns), None if t1_ns is None else int(t1_ns),
+               local_clock=local_clock)
+    live = [v for d in devs for v in d.videos if v.frames]
+    if not live:
+        raise ExportError("no camera has a frame in this time window" if (t0_ns is not None or t1_ns is not None)
+                          else "the recording has no video frames")
+    if out.t0 is not None or out.t1 is not None:
+        firsts = [int(v.s[v.k0]) for v in live]
+        out.w0 = min(firsts + ([out.t0] if out.t0 is not None else [])) if out.t0 is not None else None
+        out.w1 = out.t1
+    for d in devs:
+        for v in d.videos:
+            if v.nf < v.track.n:
+                out.notes.append(f"{v.files.mp4.name}: the video has {v.track.n} frames, its .vts {len(v.g)}; "
+                                 f"the last {v.track.n - v.nf} have no time and are left out")
+    return out
 
-_AUD = {"h264": b"\x00\x00\x01\x09", "h265": b"\x00\x00\x01\x46\x01"}
 
-
-def iter_access_units(mp4: Path, codec: str, chunk: int = 1 << 20) -> Iterator[bytes]:
-    """Yield the video's frames in decode order, each an Annex B access unit
-    (keyframes carry their parameter sets). Stream copy, no re-encode."""
-    bsf = {"h264": "h264_mp4toannexb,h264_metadata=aud=insert",
-           "h265": "hevc_mp4toannexb,hevc_metadata=aud=insert"}[codec]
-    fmt = {"h264": "h264", "h265": "hevc"}[codec]
-    proc = subprocess.Popen(
-        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(mp4), "-map", "0:v:0", "-c:v", "copy",
-         "-bsf:v", bsf, "-f", fmt, "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    marker = _AUD[codec]
-    buf = bytearray()
-    cur = None              # start of the access unit being collected
-    try:
-        while True:
-            data = proc.stdout.read(chunk)
-            if data:
-                buf += data
-            while True:
-                # Skip past the current unit's own delimiter before searching.
-                i = buf.find(marker, 0 if cur is None else cur + 5)
-                if i < 0:
-                    break
-                cut = i - 1 if i > 0 and buf[i - 1] == 0 else i   # 4-byte start code
-                if cur is not None:
-                    yield bytes(buf[cur:cut])
-                del buf[:cut]
-                cur = 0
-            if not data:
-                break
-        if cur is not None and buf:
-            yield bytes(buf)
-    finally:
-        proc.stdout.close()
-        proc.wait()
-
-
-# --------------------------------------------------------------------------
-# Time mapping
-# --------------------------------------------------------------------------
-
-def frame_times_ns(vts: VtsData, use_global: bool) -> np.ndarray:
-    """Per-frame output timestamps: exposure-centre on the device clock, or on
-    the multi-camera master clock when the take was synced."""
-    return (vts.global_sof_ns() if use_global else vts.best_timestamps_ns.astype(np.int64))
-
-
-def device_to_output_ns(vts: VtsData, t_dev: np.ndarray, use_global: bool) -> np.ndarray:
-    """Map other device-clock times (IMU) onto the same timeline as the frames."""
-    t_dev = t_dev.astype(np.int64)
-    if not use_global:
-        return t_dev
-    sof = vts.best_timestamps_ns.astype(np.int64)
-    glob = vts.global_sof_ns()
-    if len(sof) < 2:
-        return t_dev
-    off = np.interp(t_dev.astype(np.float64), sof.astype(np.float64),
-                    (glob - sof).astype(np.float64))
-    return t_dev + off.astype(np.int64)
-
-
-# --------------------------------------------------------------------------
-# Message builders
-# --------------------------------------------------------------------------
-
-def _camera_info(cam: dict, frame_id: str, stamp_ns: int) -> dict:
-    intr = cam["intrinsics"]
-    fx, fy, cx, cy = intr["fx"], intr["fy"], intr["cx"], intr["cy"]
-    d = list(map(float, intr.get("distortion", [])))
-    if intr.get("model") == "equidistant":
-        model = "equidistant"                 # Kannala-Brandt k1..k4 (ROS fisheye)
+# --------------------------------------------------------------------------------------------- metadata (spec 5.)
+def _device_record(d: Device) -> dict[str, str]:
+    v0 = d.videos[0]
+    h = v0.vts_header
+    rec = {"base": d.cam.base, "role": d.role, "files": ",".join(v.files.mp4.name for v in d.videos),
+           "codec": v0.codec, "width": str(v0.width), "height": str(v0.height),
+           "frames": ",".join(str(v.frames) for v in d.videos),
+           "first_frame": ",".join(str(v.k0 if v.frames else 0) for v in d.videos),
+           "shutter": v0.shutter, "readout_time_us": str(v0.readout_us),
+           "frame_centered": "true" if v0.centered else "false",
+           "calibration": d.calib_source, "topic_prefix": d.prefix}
+    if h.version >= 3:
+        rec["sync"] = "master" if h.sync_flags & 0x2 else "synced" if h.sync_flags & 0x1 else "not synced"
+        rec["sync_quality_us"] = str(h.sync_quality_us)
+        rec["master_clock_offset_ns"] = str(h.master_clock_offset_ns)
     else:
-        model = "plumb_bob"                   # radtan k1 k2 p1 p2 [k3]
+        rec["sync"] = "not synced"
+    meta = d.meta or {}
+    dev_id = meta.get("device_id")
+    if isinstance(dev_id, str) and dev_id:
+        rec["device_id"] = dev_id
+    elif d.imu is not None and any(d.imu_device_id):
+        rec["device_id"] = d.imu_device_id.hex()
+    if d.tag:
+        rec["device_tag"] = d.tag
+    for k in ("fw_version", "hw_generation"):
+        if isinstance(meta.get(k), str) and meta[k]:
+            rec[k] = meta[k]
+    if d.imu is not None:
+        rec["imu_rate_hz"] = str(d.imu_rate)
+        rec["magnetometer"] = "true" if d.mag else "false"
+    if d.calib_file is not None:
+        rec["calibration_file"] = d.calib_file.name
+    return rec
+
+
+def _calib_record(d: Device) -> dict[str, str]:
+    rec = {"source": d.calib_source, "json": W.canonical_json(d.calib)}
+    if d.calib_source == "file":
+        rec["file"] = d.calib_file.name
+        if d.calib_text is not None:
+            rec["file_text"] = d.calib_text
+    return rec
+
+
+def metadata_records(p: Plan) -> list[tuple[str, dict[str, str]]]:
+    common = {"format": FORMAT, "clock": "device" if p.local_clock else "master"}
+    if p.t0 is not None:
+        common["t0_ns"] = str(p.t0)
+    if p.t1 is not None:
+        common["t1_ns"] = str(p.t1)
+    if not p.kit:
+        d = p.devices[0]
+        out = [("trinet", {**_device_record(d), **common})]
+        if d.calib:
+            out.append(("trinet_calibration", _calib_record(d)))
+        return out
+    kit = {**common, "devices": ",".join(d.role for d in p.devices)}
+    for d in p.devices:
+        r = _device_record(d)
+        for k in ("base", "device_tag", "sync", "sync_quality_us", "topic_prefix"):
+            if k in r:
+                kit[f"{d.role}.{k}"] = r[k]
+    out = [("trinet_kit", kit)]
+    for d in p.devices:
+        out.append((f"trinet_{d.role}", _device_record(d)))
+        if d.calib:
+            out.append((f"trinet_calibration_{d.role}", _calib_record(d)))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- streams (spec 3.)
+def _video_stream(v: Video, cid: int, fd: int):
+    tr = v.track
+    sync = v.sync
+    seq = 0
+    for i in range(v.k0, v.k1):
+        sample = os.pread(fd, int(tr.sizes[i]), int(tr.offsets[i]))
+        if len(sample) != int(tr.sizes[i]):
+            raise ExportError(f"{v.files.mp4.name}: the video file ends early (frame {i})")
+        au = annexb(sample, v.nal_size, v.codec, bool(sync[i]), v.ps)
+        yield int(v.s[i]), cid, seq, W.compressed_video(int(v.s[i]), v.frame_id, au, v.codec)
+        seq += 1
+
+
+def _frame_info_stream(v: Video, cid: int):
+    hv = v.vts_header.version
+    rolling = v.shutter == "rolling"
+    centered = v.centered
+    for seq, i in enumerate(range(v.k0, v.k1)):
+        expo = int(v.exposure[i]) if hv >= 4 and v.exposure is not None else 0
+        ro = int(v.readout[i]) if hv >= 4 and v.readout is not None else 0
+        locked = not (int(v.flags[i]) & TIMING_PHASE_UNLOCKED) if hv >= 4 and v.flags is not None else True
+        t = int(v.s[i])
+        yield t, cid, seq, W.frame_info(t, v.frame_id, int(v.frame_numbers[i]), expo, ro, rolling, centered,
+                                        locked, int(v.local[i]))
+
+
+def _camera_info_stream(v: Video, cam: dict, cid: int):
+    model = "equidistant" if cam["model"] == "equidistant" else "plumb_bob"
+    d = list(cam["distortion"])
+    if model == "plumb_bob":
         d = (d + [0.0] * 5)[:5]
-    w, h = intr["image_size"]
-    return {
-        "header": {"stamp": _stamp(stamp_ns), "frame_id": frame_id},
-        "height": int(h), "width": int(w), "distortion_model": model, "d": d,
-        "k": [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0],
-        "r": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-        "p": [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0],
-        "binning_x": 0, "binning_y": 0,
-        "roi": {"x_offset": 0, "y_offset": 0, "height": 0, "width": 0, "do_rectify": False},
-    }
+    w, h = cam["image_size"]
+    sync = v.sync
+    seq = 0
+    for i in range(v.k0, v.k1):
+        if sync[i]:
+            t = int(v.s[i])
+            yield t, cid, seq, W.camera_info(t, v.frame_id, w, h, model, d, cam["fx"], cam["fy"], cam["cx"],
+                                             cam["cy"])
+            seq += 1
 
 
-def _transform(parent: str, child: str, T: np.ndarray, stamp_ns: int) -> dict:
-    """ROS TransformStamped: the pose of ``child`` expressed in ``parent``."""
-    T = np.asarray(T, dtype=float)
-    x, y, z, w = _rot_to_quat(T[:3, :3])
-    return {
-        "header": {"stamp": _stamp(stamp_ns), "frame_id": parent},
-        "child_frame_id": child,
-        "transform": {"translation": {"x": T[0, 3], "y": T[1, 3], "z": T[2, 3]},
-                      "rotation": {"x": x, "y": y, "z": z, "w": w}},
-    }
+def _imu_rows(dev: Device):
+    """(first index, rows (n, sample size) uint8) blocks of the device's .imu."""
+    ss = 44 if dev.imu_version == 1 else 76 if dev.imu_version == 2 else 80
+    n = (dev.imu.stat().st_size - IMU_HEADER) // ss
+    if n <= 0:
+        return
+    mm = np.memmap(dev.imu, dtype=np.uint8, mode="r", offset=IMU_HEADER, shape=(n * ss,))
+    for a in range(0, n, IMU_BLOCK):
+        b = min(a + IMU_BLOCK, n)
+        yield a, np.array(mm[a * ss:b * ss]).reshape(b - a, ss)
+    del mm
 
 
-def _imu_covariances(calib: Optional[dict], rate_hz: float):
-    """Per-sample white-noise covariance from the calibrated noise densities
-    (sigma^2 = density^2 * rate); unknown (all zero) when there is no model."""
-    nm = ((calib or {}).get("imu") or {}).get("noise_model") or {}
-    g, a = nm.get("gyro_noise_density"), nm.get("accel_noise_density")
-    def diag(v):
+def _in_window(t: np.ndarray, w0, w1) -> np.ndarray:
+    keep = np.ones(len(t), bool)
+    if w0 is not None:
+        keep &= t >= w0
+    if w1 is not None:
+        keep &= t < w1
+    return keep
+
+
+def _imu_cov(dev: Device):
+    imu = (dev.calib or {}).get("imu") or {}
+    rate = dev.imu_rate
+
+    def cov(nd):
+        if nd is None or rate == 0:
+            return [0.0] * 9
+        v = (nd * nd) * rate
         return [v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v]
-    gc = diag(float(g) ** 2 * rate_hz) if g and rate_hz > 0 else [0.0] * 9
-    ac = diag(float(a) ** 2 * rate_hz) if a and rate_hz > 0 else [0.0] * 9
-    return gc, ac
+
+    return cov(imu.get("gyro_noise_density")), cov(imu.get("accel_noise_density"))
 
 
-# --------------------------------------------------------------------------
-# Conversion
-# --------------------------------------------------------------------------
-
-@dataclass
-class ExportStats:
-    frames: dict = field(default_factory=dict)
-    imu_samples: int = 0
-    mag_samples: int = 0
-    notes: List[str] = field(default_factory=list)
-
-
-def shutter_info(vts: VtsData) -> Tuple[str, int, bool]:
-    """(shutter, readout_us, frame_centered) from the .vts timing flags."""
-    flags = int(vts.timing_flags[0]) if vts.timing_flags is not None and len(vts.timing_flags) else 0
-    ro = vts.readout_time_us
-    readout = int(np.median(ro[ro > 0])) if ro is not None and np.any(ro > 0) else 0
-    if vts.is_rolling_shutter:
-        return "rolling", readout, bool(flags & TIMING_FRAME_CENTERED)
-    if vts.is_global_shutter:
-        return "global", 0, False
-    return "unknown", 0, False
-
-
-def export(rec: Recording, out_path: str, *, use_global_clock: bool = True,
-           apply_timeshift: bool = False, compression: str = "zstd",
-           camera_info_every: int = 30, progress=None) -> ExportStats:
-    from mcap.writer import CompressionType
-    from mcap_ros2.writer import Writer
-
-    stats = ExportStats(notes=list(rec.notes))
-    comp = {"zstd": CompressionType.ZSTD, "lz4": CompressionType.LZ4,
-            "none": CompressionType.NONE}[compression]
-    calib = rec.calibration
-    cams = rec.cameras
-    ref_vts = cams[0].vts
-
-    frame_t = [frame_times_ns(c.vts, use_global_clock) for c in cams]
-    # Kalibr convention t_imu = t_cam + timeshift: shift camera times onto the IMU clock.
-    if apply_timeshift and calib:
-        for i, cam in enumerate(calib["cameras"][:len(cams)]):
-            ts = float(cam.get("timeshift_cam_imu_s") or 0.0)
-            frame_t[i] = frame_t[i] + np.int64(round(ts * 1e9))
-
-    t0 = int(min(ft[0] for ft in frame_t))
-
-    with open(out_path, "wb") as f:
-        writer = Writer(f, chunk_size=4 << 20, compression=comp)
-        schemas = {k: writer.register_msgdef(k, v) for k, v in MSGDEFS.items()}
-
-        # ---- metadata ---------------------------------------------------
-        shutters = [shutter_info(c.vts) for c in cams]
-        meta = {
-            "base_name": rec.base,
-            "cameras": str(len(cams)),
-            "codec": ",".join(c.codec for c in cams),
-            "shutter": shutters[0][0],
-            "readout_time_us": str(shutters[0][1]),
-            "frame_centered": str(shutters[0][2]).lower(),
-            "clock": "multi-camera master clock" if use_global_clock and ref_vts.synced
-                     else "device monotonic clock",
-            "camera_time_reference": "exposure centre" + (
-                " of the middle row" if shutters[0][2] else
-                " of the top row" if shutters[0][0] == "rolling" else ""),
-            "timeshift_applied": str(bool(apply_timeshift and calib)).lower(),
-            "cam0": "left eye (_L)" if len(cams) == 2 else "camera",
-        }
-        if len(cams) == 2:
-            meta["cam1"] = "right eye (_R)"
-        for k in ("device_id", "fw_version", "hw_generation", "source"):
-            if rec.meta.get(k) is not None:
-                meta[k] = str(rec.meta[k])
-        if (rec.meta.get("drops") or {}).get("dropped") is not None:
-            meta["frames_dropped"] = str(rec.meta["drops"]["dropped"])
-        writer._writer.add_metadata("trinet", meta)
-        if calib:
-            writer._writer.add_metadata("trinet_calibration", {"json": json.dumps(calib)})
-
-        # ---- static transforms -----------------------------------------
-        if calib:
-            tfs = []
-            if calib.get("T_cam0_imu") is not None:
-                tfs.append(_transform("cam0", "imu", calib["T_cam0_imu"], t0))
-            if calib.get("T_cam1_cam0") is not None and len(cams) == 2:
-                T_cam0_cam1 = np.linalg.inv(np.asarray(calib["T_cam1_cam0"], dtype=float))
-                tfs.append(_transform("cam0", "cam1", T_cam0_cam1, t0))
-            if tfs:
-                writer.write_message("/tf_static", schemas["tf2_msgs/msg/TFMessage"],
-                                     {"transforms": tfs}, log_time=t0, publish_time=t0)
-
-        # ---- time-ordered streams --------------------------------------
-        def camera_stream(ci: int):
-            cam = cams[ci]
-            ts = frame_t[ci]
-            vts = cam.vts
-            shutter, readout, centered = shutters[ci]
-            flags = vts.timing_flags if vts.timing_flags is not None else np.zeros(len(ts), np.uint32)
-            expo = vts.exposure_us if vts.exposure_us is not None else np.zeros(len(ts), np.uint32)
-            ro = vts.readout_time_us if vts.readout_time_us is not None else np.zeros(len(ts), np.uint32)
-            dev = vts.best_timestamps_ns
-            n = 0
-            for n, au in enumerate(iter_access_units(cam.mp4, cam.codec)):
-                if n >= len(ts):
-                    stats.notes.append(f"{cam.mp4.name}: video has more frames than the .vts "
-                                       f"({len(ts)}); extra frames dropped")
-                    break
-                t = int(ts[n])
-                yield (t, 0, ci, "video", n, au)
-                yield (t, 1, ci, "info", n, (int(vts.frame_numbers[n]), int(expo[n]), int(ro[n]),
-                                              shutter == "rolling", centered,
-                                              not bool(int(flags[n]) & TIMING_PHASE_UNLOCKED),
-                                              int(dev[n])))
-                if calib and ci < len(calib["cameras"]) and n % camera_info_every == 0:
-                    yield (t, 2, ci, "caminfo", n, None)
-            else:
-                n += 1
-                if n < len(ts):
-                    stats.notes.append(f"{cam.mp4.name}: video has {n} frames, .vts has {len(ts)}")
-
-        def imu_stream():
-            imu = rec.imu
-            t = device_to_output_ns(ref_vts, imu.timestamps_ns, use_global_clock)
-            for i in range(imu.num_samples):
-                yield (int(t[i]), 3, -1, "imu", i, None)
-
-        def mag_stream():
-            imu = rec.imu
-            if imu.mag_age_us is None or imu.header.version < 5 or not imu.header.mag_present:
+def _imu_stream(dev: Device, cid: int, w0, w1):
+    gc, ac = _imu_cov(dev)
+    enc = W.ImuEncoder(dev.imu_frame, gc, ac)
+    carry, seq = 0, 0
+    for a, rows in _imu_rows(dev):
+        t = rows[:, :8].copy().view("<u8").reshape(-1).astype(np.int64)
+        f = rows[:, 8:32].copy().view("<f4").reshape(-1, 6)
+        u, carry = monotone(dev.clock.master(t), carry, a)
+        keep = np.flatnonzero(_in_window(u, w0, w1))
+        if not len(keep):
+            if w1 is not None and len(u) and u[-1] >= w1:
                 return
-            # Each magnetometer reading is repeated on the IMU samples that follow
-            # it; a new reading is a change in value. Its own time is the sample
-            # time minus mag_age_us.
-            have = imu.mag_age_us > 0
-            m = imu.mag
-            new = have.copy()
-            new[1:] &= np.any(m[1:] != m[:-1], axis=1) | ~have[:-1]
-            idx = np.nonzero(new)[0]
-            t_mag = imu.timestamps_ns[idx].astype(np.int64) - imu.mag_age_us[idx].astype(np.int64) * 1000
-            t_out = device_to_output_ns(ref_vts, t_mag, use_global_clock)
-            order = np.argsort(t_out, kind="stable")
-            for k in order:
-                yield (int(t_out[k]), 4, -1, "mag", int(idx[k]), None)
+            continue
+        payloads = enc.many(u[keep], f[keep, 3:6], f[keep, 0:3])
+        for k, pl in zip(u[keep].tolist(), payloads):
+            yield k, cid, seq, pl
+            seq += 1
+        if w1 is not None and u[-1] >= w1:
+            return
 
-        streams = [camera_stream(i) for i in range(len(cams))]
-        if rec.imu is not None:
-            streams += [imu_stream(), mag_stream()]
-            rate = rec.imu.actual_rate_hz
-            gyro_cov, acc_cov = _imu_covariances(calib, rate)
 
-        for t, _, ci, kind, idx, payload in heapq.merge(*streams, key=lambda e: (e[0], e[1], e[2])):
-            if kind == "video":
-                cam = cams[ci]
-                writer.write_message(f"/{cam.name}/video", schemas["foxglove_msgs/msg/CompressedVideo"],
-                                     {"timestamp": _stamp(t), "frame_id": cam.name,
-                                      "data": payload, "format": cam.codec},
-                                     log_time=t, publish_time=t)
-                stats.frames[cam.name] = stats.frames.get(cam.name, 0) + 1
-                if progress and ci == 0 and idx % 300 == 0:
-                    progress(idx, len(frame_t[0]))
-            elif kind == "info":
-                fn, ex, ro, rolling, centered, locked, dev = payload
-                writer.write_message(f"/{cams[ci].name}/frame_info", schemas["trinet_msgs/msg/FrameInfo"],
-                                     {"header": {"stamp": _stamp(t), "frame_id": cams[ci].name},
-                                      "frame_number": fn, "exposure_us": ex, "readout_time_us": ro,
-                                      "rolling_shutter": rolling, "frame_centered": centered,
-                                      "phase_locked": locked, "device_sof_ns": dev},
-                                     log_time=t, publish_time=t)
-            elif kind == "caminfo":
-                writer.write_message(f"/{cams[ci].name}/camera_info", schemas["sensor_msgs/msg/CameraInfo"],
-                                     _camera_info(calib["cameras"][ci], cams[ci].name, t),
-                                     log_time=t, publish_time=t)
-            elif kind == "imu":
-                imu = rec.imu
-                a, g = imu.accel[idx], imu.gyro[idx]
-                writer.write_message("/imu", schemas["sensor_msgs/msg/Imu"], {
-                    "header": {"stamp": _stamp(t), "frame_id": "imu"},
-                    "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
-                    "orientation_covariance": [-1.0] + [0.0] * 8,   # not provided
-                    "angular_velocity": {"x": float(g[0]), "y": float(g[1]), "z": float(g[2])},
-                    "angular_velocity_covariance": gyro_cov,
-                    "linear_acceleration": {"x": float(a[0]), "y": float(a[1]), "z": float(a[2])},
-                    "linear_acceleration_covariance": acc_cov,
-                }, log_time=t, publish_time=t)
-                stats.imu_samples += 1
-            elif kind == "mag":
-                m = rec.imu.mag[idx] * 1e-6            # uT -> T
-                writer.write_message("/imu/mag", schemas["sensor_msgs/msg/MagneticField"], {
-                    "header": {"stamp": _stamp(t), "frame_id": "imu"},
-                    "magnetic_field": {"x": float(m[0]), "y": float(m[1]), "z": float(m[2])},
-                    "magnetic_field_covariance": [0.0] * 9,
-                }, log_time=t, publish_time=t)
-                stats.mag_samples += 1
+def _mag_stream(dev: Device, cid: int, w0, w1):
+    carry, seq, k = 0, 0, 0
+    prev_age, prev_mag = None, None
+    for _a, rows in _imu_rows(dev):
+        t = rows[:, :8].copy().view("<u8").reshape(-1).astype(np.int64)
+        mag_b = rows[:, 32:44]
+        age = rows[:, 76:80].copy().view("<f4").reshape(-1)
+        have = age > 0
+        prev_have = np.empty(len(age), bool)
+        prev_have[1:] = age[:-1] > 0
+        prev_have[0] = bool(prev_age > 0) if prev_age is not None else False
+        changed = np.empty(len(age), bool)
+        changed[1:] = np.any(mag_b[1:] != mag_b[:-1], axis=1)
+        changed[0] = True if prev_mag is None else bool(np.any(mag_b[0] != prev_mag))
+        new = have & (~prev_have | changed)
+        if prev_age is None:
+            new[0] = bool(have[0])
+        prev_age, prev_mag = float(age[-1]), mag_b[-1].copy()
+        idx = np.flatnonzero(new)
+        if not len(idx):
+            continue
+        age_ns = np.trunc(age[idx].astype(np.float64) * 1000.0).astype(np.int64)
+        mm = dev.clock.master(t[idx] - age_ns)
+        v, carry = monotone(mm, carry, k)
+        k += len(idx)
+        mag = rows[idx, 32:44].copy().view("<f4").reshape(-1, 3).astype(np.float64)
+        keep = np.flatnonzero(_in_window(v, w0, w1))
+        for j in keep.tolist():
+            tt = int(v[j])
+            yield tt, cid, seq, W.magnetic_field(tt, dev.imu_frame, float(mag[j, 0]) / 1e6, float(mag[j, 1]) / 1e6,
+                                                  float(mag[j, 2]) / 1e6)
+            seq += 1
+        if w1 is not None and len(v) and v[-1] >= w1:
+            return
 
-        if calib:
-            writer._writer.add_attachment(
-                create_time=t0, log_time=t0, name="calibration.json",
-                media_type="application/json", data=json.dumps(calib, indent=1).encode())
-        writer.finish()
-    return stats
+
+def _transforms(dev: Device, t: int) -> list:
+    cal = dev.calib
+    if not cal:
+        return []
+    out = []
+    if cal.get("T_cam0_imu") is not None:
+        T = cal["T_cam0_imu"]
+        out.append((t, dev.cam_frame(0), dev.imu_frame, (T[0][3], T[1][3], T[2][3]), W.quaternion(T)))
+    if dev.stereo and cal.get("T_cam1_cam0") is not None:
+        T = W.rigid_inverse(cal["T_cam1_cam0"])
+        out.append((t, dev.cam_frame(0), dev.cam_frame(1), (T[0][3], T[1][3], T[2][3]), W.quaternion(T)))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- writing
+def write(p: Plan, stream, metadata: list | None = None, progress=None) -> dict:
+    """Writes the MCAP of plan ``p`` to a binary stream. Returns the report."""
+    w = W.McapWriter(stream)
+    for name, rec in metadata_records(p) + [(n, dict(r)) for n, r in (metadata or [])]:
+        w.add_metadata(name, rec)
+    schema_ids: dict[str, int] = {}
+    topics: dict[int, str] = {}
+    video_cids: set[int] = set()
+
+    def channel(topic: str, schema: str) -> int:
+        if schema not in schema_ids:
+            schema_ids[schema] = w.add_schema(schema, "ros2msg", MSGDEFS[schema].encode())
+        cid = w.add_channel(topic, schema_ids[schema], "cdr")
+        topics[cid] = topic
+        if schema == S_VIDEO:
+            video_cids.add(cid)
+        return cid
+
+    tf_devs = [d for d in p.devices if _transforms(d, 0)]
+    tf_cid = channel("/tf_static", S_TF) if tf_devs else None
+    fds = []
+    streams = []
+    report = {"format": FORMAT, "kit": p.kit, "t0_ns": p.t0, "t1_ns": p.t1, "w0_ns": p.w0, "devices": [],
+              "notes": list(p.notes)}
+    try:
+        for d in p.devices:
+            dr = {"role": d.role, "base": d.cam.base, "device_tag": d.tag, "calibration": d.calib_source,
+                  "calibration_file": d.calib_file.name if d.calib_file else None, "videos": []}
+            for v in d.videos:
+                cid_v = channel(f"{v.topic}/video", S_VIDEO)
+                cams = (d.calib or {}).get("cameras") or []
+                cid_i = channel(f"{v.topic}/camera_info", S_INFO) if v.index < len(cams) else None
+                cid_f = channel(f"{v.topic}/frame_info", S_FRAME)
+                if v.frames:
+                    fd = os.open(v.files.mp4, os.O_RDONLY)
+                    fds.append(fd)
+                    streams.append(_video_stream(v, cid_v, fd))
+                    if cid_i:
+                        streams.append(_camera_info_stream(v, cams[v.index], cid_i))
+                    streams.append(_frame_info_stream(v, cid_f))
+                dr["videos"].append({"file": v.files.mp4.name, "eye": v.files.eye, "codec": v.codec,
+                                     "frames": v.frames, "of_frames": v.nf, "first_frame": v.k0 if v.frames else None,
+                                     "first_ns": int(v.s[v.k0]) if v.frames else None,
+                                     "last_ns": int(v.s[v.k1 - 1]) if v.frames else None})
+            if d.imu is not None:
+                cid_m = channel(f"{d.prefix}/imu", S_IMU)
+                streams.append(_imu_stream(d, cid_m, p.w0, p.w1))
+                if d.mag:
+                    streams.append(_mag_stream(d, channel(f"{d.prefix}/imu/mag", S_MAG), p.w0, p.w1))
+            report["devices"].append(dr)
+        # the first message of each stream: T_start, the /tf_static time (spec 3.3)
+        heads = []
+        for s in streams:
+            first = next(s, None)
+            if first is not None:
+                heads.append((first, s))
+        t_start = min(h[0] for h, _s in heads)
+        merged = [_chain(h, s) for h, s in heads]
+        if tf_cid is not None:
+            tfm = [(t_start, tf_cid, k, W.tf_message(_transforms(d, t_start))) for k, d in enumerate(tf_devs)]
+            merged.insert(0, iter(tfm))
+        w.start_messages()
+        total_frames = sum(v.frames for d in p.devices for v in d.videos) or 1
+        done_frames = 0
+        for t, cid, seq, payload in heapq.merge(*merged, key=lambda e: (e[0], e[1], e[2])):
+            w.add_message(cid, t, payload, seq)
+            if progress is not None and cid in video_cids:
+                done_frames += 1
+                if done_frames % 300 == 0:
+                    progress(done_frames, total_frames)
+        res = w.finish()
+    finally:
+        for fd in fds:
+            os.close(fd)
+    report.update(res)
+    report["t_start_ns"] = t_start
+    report["messages_per_topic"] = {topics[c]: n for c, n in sorted(w.counts.items())}
+    report["topics"] = [topics[c] for c in sorted(topics)]
+    return report
+
+
+def _chain(first, s):
+    yield first
+    yield from s
+
+
+def export_files(files, out, *, t0_ns: int | None = None, t1_ns: int | None = None, roles: dict | None = None,
+                 calibration: dict | None = None, metadata: list | None = None, local_clock: bool = False,
+                 apply_timeshift: bool = False, progress=None) -> dict:
+    """Export ``files`` (a folder, a path or a list of paths) to the MCAP file ``out`` (written as ``out.part``
+    and renamed when complete), or to a binary stream. Returns the report."""
+    p = plan(files, t0_ns, t1_ns, roles, calibration, local_clock=local_clock, apply_timeshift=apply_timeshift)
+    return export_plan(p, out, metadata, progress)
+
+
+def export_plan(p: Plan, out, metadata: list | None = None, progress=None) -> dict:
+    """``export_files`` of a plan made before (``plan``)."""
+    tic = time.time()
+    if hasattr(out, "write"):
+        rep = write(p, out, metadata, progress)
+    else:
+        out = Path(out)
+        tmp = out.with_name(out.name + ".part")
+        try:
+            with open(tmp, "wb", buffering=1 << 20) as f:
+                rep = write(p, f, metadata, progress)
+            os.replace(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        rep["file"] = str(out)
+    rep["seconds"] = round(time.time() - tic, 3)
+    return rep
+
+
+# --------------------------------------------------------------------------------------------- command line
+def _kv(items, what: str) -> dict:
+    out = {}
+    for it in items or []:
+        if "=" not in it:
+            raise SystemExit(f"--{what} wants KEY=VALUE, not {it!r}")
+        k, v = it.split("=", 1)
+        out[k.strip().lower() if what == "role" and re.fullmatch(r"[0-9A-Fa-f]{8}", k.strip()) else k.strip()] = \
+            v.strip()
+    return out
+
+
+def _metadata_args(items) -> list:
+    out = []
+    for it in items or []:
+        if "=" not in it:
+            raise SystemExit(f"--metadata wants NAME=JSON, not {it!r}")
+        name, js = it.split("=", 1)
+        if js.startswith("@"):
+            js = Path(js[1:]).read_text()
+        d = json.loads(js)
+        if not isinstance(d, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in d.items()):
+            raise SystemExit("--metadata wants a JSON object of strings")
+        out.append((name, d))
+    return out
+
+
+def legacy_files(recording: str) -> list[Path]:
+    """The files of one recording named the old way (``scripts/to_mcap.py``): an ``.mp4`` / sidecar of it or
+    ``dir/basename``. A video whose ``.vts`` / ``.imu`` sidecar is missing gets the copy embedded in it (TMF),
+    written with links to its files in a temporary folder."""
+    p = Path(recording)
+    stem = p.stem if p.suffix else p.name
+    base = stem[:-2] if stem.endswith(("_L", "_R")) else stem
+    folder = p.parent
+    if not folder.is_dir():
+        raise ExportError(f"{folder} is not a folder")
+    found = sorted(q for q in folder.iterdir() if q.is_file() and q.stem in (base, f"{base}_L", f"{base}_R"))
+    mp4s = [q for q in found if q.suffix.lower() == ".mp4"]
+    if not mp4s:
+        raise ExportError(f"no video of {base} in {folder}")
+    missing = [q for q in mp4s if not q.with_suffix(".vts").exists()] + \
+        ([] if (folder / f"{base}.imu").exists() else [mp4s[0]])
+    if not missing:
+        return found
+    import tempfile  # noqa: PLC0415
+
+    from .tmf import read_tmf  # noqa: PLC0415
+
+    tmp = Path(tempfile.mkdtemp(prefix="trinet_mcap_"))
+    for q in found:
+        (tmp / q.name).symlink_to(q.resolve())
+    for q in mp4s:
+        rec = read_tmf(q)
+        if not q.with_suffix(".vts").exists() and rec.vts_bytes():
+            (tmp / f"{q.stem}.vts").write_bytes(rec.vts_bytes())
+        if not (tmp / f"{base}.imu").exists() and rec.imu_bytes():
+            (tmp / f"{base}.imu").write_bytes(rec.imu_bytes())
+    return sorted(tmp.iterdir())
+
+
+def _print_summary(p: Plan) -> None:
+    for d in p.devices:
+        print(f"  {d.role:12s} {d.cam.base}: " + ", ".join(
+            f"{v.files.mp4.name} {v.codec} {v.width}x{v.height} {v.frames}/{v.nf} frames {v.shutter} shutter"
+            for v in d.videos) + f"; calibration {d.calib_source}"
+              + (f" ({d.calib_file.name})" if d.calib_file else "")
+              + (f", imu {d.imu_rate} Hz" if d.imu else "") + (", magnetometer" if d.mag else ""), file=sys.stderr)
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    oracle = bool(argv) and argv[0] == "oracle"
+    if argv and argv[0] in ("oracle", "export"):
+        argv = argv[1:]
+    ap = argparse.ArgumentParser(prog="python -m trinet_tools.mcap_export" + (" oracle" if oracle else ""),
+                                 description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="+", help="the recording: a folder (a kit), its files, or one camera's .mp4 / "
+                                             "sidecar / dir/basename")
+    ap.add_argument("-o", "--output", help="output .mcap ('-' = standard output)")
+    ap.add_argument("--t0-ns", type=int, help="window start on the master clock (ns)")
+    ap.add_argument("--t1-ns", type=int, help="window end on the master clock (ns)")
+    ap.add_argument("--role", action="append", help="DEVICE=ROLE (DEVICE: device tag or base name; ROLE: head, "
+                                                    "wrist_left, wrist_right, ...)")
+    ap.add_argument("--calibration", action="append",
+                    help="[DEVICE=]FILE: a camera's calibration JSON (without DEVICE: the recording's one camera)")
+    ap.add_argument("--metadata", action="append", help="NAME=JSON (or NAME=@file.json): an extra metadata record")
+    if not oracle:
+        ap.add_argument("--local-clock", action="store_true",
+                        help="keep each camera's own clock instead of the take's master clock")
+        ap.add_argument("--apply-timeshift", action="store_true",
+                        help="shift camera times by the calibrated camera-IMU timeshift (t_imu = t_cam + ts)")
+        ap.add_argument("--compression", choices=["zstd", "lz4", "none"], default="none",
+                        help="accepted for compatibility: chunks are always uncompressed (the video is compressed "
+                             "already)")
+    a = ap.parse_args(argv)
+    files = a.files
+    try:
+        if not oracle and len(files) == 1 and not Path(files[0]).is_dir():
+            files = legacy_files(files[0])
+        roles = _kv(a.role, "role")
+        cal: dict = {}
+        lone = None
+        for it in a.calibration or []:
+            k, _sep, v = it.partition("=")
+            if v and not Path(it).exists():
+                cal[k] = v
+            else:
+                lone = it
+        kw = {} if oracle else {"local_clock": a.local_clock, "apply_timeshift": a.apply_timeshift}
+        p = plan(files, a.t0_ns, a.t1_ns, roles, cal, **kw)
+        if lone is not None:
+            if len(p.devices) != 1:
+                raise ExportError("--calibration FILE without a camera needs a recording of one camera; use "
+                                  "--calibration DEVICE=FILE")
+            cal[p.devices[0].tag or p.devices[0].cam.base] = lone
+            p = plan(files, a.t0_ns, a.t1_ns, roles, cal, **kw)
+        meta = _metadata_args(a.metadata)
+        out = a.output
+        if out is None:
+            if oracle:
+                out = "-"
+            else:
+                first = Path(a.files[0])
+                folder = first if first.is_dir() else first.parent
+                out = str(folder / f"{folder.name if p.kit and first.is_dir() else p.devices[0].cam.base}.mcap")
+        if not oracle:
+            print(f"recording: {len(p.devices)} camera{'s' if len(p.devices) > 1 else ''}", file=sys.stderr)
+            _print_summary(p)
+            if a.compression != "none":
+                print("  note: chunks are written uncompressed (--compression is accepted for compatibility)",
+                      file=sys.stderr)
+
+        def prog(i, n):
+            print(f"\r  writing  {i}/{n} frames", end="", file=sys.stderr, flush=True)
+
+        if out == "-":
+            rep = export_plan(p, sys.stdout.buffer, meta)
+            sys.stdout.buffer.flush()
+        else:
+            rep = export_plan(p, out, meta, None if oracle else prog)
+    except (ExportError, CUT.CutError, M.Mp4Error) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if oracle:
+        print(json.dumps(rep), file=sys.stderr)
+    else:
+        print(f"\r  wrote {out} ({rep['bytes'] / 1e6:.1f} MB, {rep['messages']} messages, {rep['chunks']} chunks) "
+              f"in {rep['seconds']:.1f} s", file=sys.stderr)
+        for n in rep.get("notes") or []:
+            print(f"  note: {n}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
