@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — MCAP for kits and windows, without ffmpeg (`trinet_tools.mcap_export`, `docs/mcap.md`)
+
+- `trinet_tools/mcap_writer.py`: a dependency-free MCAP writer (standard library
+  + NumPy): uncompressed 4 MiB chunks, message indexes, statistics, chunk and
+  metadata indexes, summary offsets, every CRC; the ROS 2 CDR messages Trinet
+  files use. The file layout is specified byte for byte in `docs/mcap.md`
+  (`trinet-mcap/1`) so Studio's browser writes identical files.
+- `trinet_tools/mcap_export.py` reworked onto it: video frames become Annex B
+  access units straight from the MP4 sample tables (no ffmpeg / ffprobe); wrist
+  kits (`/head/cam0/video`, `/wrist_left/video`, ... on the head's master clock,
+  `trinet_kit` metadata, one `/tf_static` message per camera); a time window
+  starting each video at its keyframe at or before `t0`, as `trinet_tools.cut`;
+  constant memory; `python -m trinet_tools.mcap_export [oracle]`. The old
+  `scripts/to_mcap.py` flags still work (`--compression` is accepted, chunks are
+  uncompressed). Changes: `camera_info` at every keyframe (was every 30
+  frames); no `calibration.json` attachment (the calibration is in the
+  `trinet_calibration` metadata, with the file's own text); frame stamps of a
+  topic strictly increase (stale start-up `.vts` entries move 1 ns after the
+  frame before); `mcap` / `mcap-ros2-support` are no longer requirements.
+
 ## Unreleased — repair recordings a power cut left unfinished (`trinet_tools.repair`)
 
 `scripts/repair_recordings.py` is now a command line over the new

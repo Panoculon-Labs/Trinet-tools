@@ -358,16 +358,20 @@ files with B-frames are refused. Library: `trinet_tools.cut.cut_recording` /
 
 ### Export to MCAP (Foxglove / ROS 2)
 
-Convert any recording (single camera or stereo, global or rolling shutter,
-H.264 or H.265) into one `.mcap` file with video, IMU, magnetometer,
-calibration and per-frame timing:
+Convert any recording (a wrist kit, a single camera or stereo, global or
+rolling shutter, H.264 or H.265; whole or a time window) into one `.mcap` file
+with video, IMU, magnetometer, calibration and per-frame timing, every camera on
+the take's master clock:
 
 ```bash
 python scripts/to_mcap.py /data/take0004_L.mp4      # stereo take -> take0004.mcap
+python -m trinet_tools.mcap_export /data/kit_take/ -o kit.mcap [--t0-ns N --t1-ns N]
 ```
 
-Video frames are copied, not re-encoded. Topics, timestamps and rolling-shutter
-row timing: [docs/mcap_export.md](docs/mcap_export.md).
+Video frames are copied, not re-encoded; pure Python + NumPy (no ffmpeg, no
+MCAP library). Topics, timestamps and rolling-shutter row timing:
+[docs/mcap_export.md](docs/mcap_export.md); the exact file layout (for other
+implementations): [docs/mcap.md](docs/mcap.md).
 
 ### Put card recordings on UTC
 
