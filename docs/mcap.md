@@ -86,8 +86,10 @@ fragmented or has no movie index (repair it first, `trinet_tools.repair`); a
 video has more than one video track, B-frames (`ctts` with a non-zero offset),
 or a codec other than `avc1`/`avc3` (H.264) / `hvc1`/`hev1` (H.265); a take is
 encrypted by the camera (`<base>.tkey` beside it, or the key SEI UUID
-`TRINETSDENCKEYv1` in its first video sample, or a `.vts`/`.imu` without its
-magic); a `.vts` is unreadable; no exported video has a frame.
+`TRINETSDENCKEYv1` in its first video sample, or a `.vts` / `.imu` at least a
+header long (32 / 64 bytes) that does not start with its magic); a `.vts` is
+unreadable; no exported video has a frame; a role is not `[a-z0-9_]+`; a
+calibration file given as input is not a calibration (4.).
 
 ---------------------------------------------------------------------------
 
@@ -218,12 +220,14 @@ bytes of VisualSampleEntry fields); the configuration is the first child of
 type `avcC` (H.264) / `hvcC` (H.265). Byte numbers below count from the start of
 the configuration box's payload (after its 8-byte box header):
 
+- No configuration box (or one too short to hold the byte): `L` = 4 and `PS` empty.
 - NAL length size `L`: avcC byte 4 `& 3` + 1; hvcC byte 21 `& 3` + 1.
 - Parameter sets `PS`: avcC: `numSPS = byte 5 & 0x1F` times (u16 BE length,
   NAL) from byte 6, then `numPPS` (u8) and `numPPS` times (u16 BE length, NAL).
   hvcC: `numArrays` = byte 22; from byte 23, per array: 1 byte (type), u16 BE
   `numNalus`, then that many (u16 BE length, NAL). `PS` = every such NAL in
-  that order (lengths that run past the box end stop the parsing).
+  that order (lengths that run past the box end stop the parsing; NALs of
+  length 0 are left out).
 - The sample's NALs: from offset 0, read `L` bytes (BE) = `n`; NAL = the next
   `n` bytes (clamped to the sample's end); repeat while at least `L` bytes are
   left. NALs of length 0 are dropped.
@@ -238,7 +242,8 @@ Width / height (metadata only): u16 BE at bytes 32 / 34 of the sample entry box.
 
 ### 3.5 Motion
 
-`.imu` (header 64 bytes; samples of 44 (v1), 76 (v2) or 80 (v3+) bytes: u64
+`.imu` (header 64 bytes, then `floor((size - 64) / sample size)` samples of 44
+(v1), 76 (v2) or 80 (v3+) bytes: u64
 `t`, f32 accel[3] m/s², f32 gyro[3] rad/s, f32 mag[3] µT, ..., v3+: f32 at
 byte 76 = `mag_age_us` on v5). Header: u32 version @8, u32 `sample_rate_hz`
 @12, u32 flags @36, device id = 16 bytes @40.
@@ -492,7 +497,9 @@ acceleration @216, @240, end 312 (+4).
 
 Per device, the first that applies:
 
-1. the calibration input for the device (by tag, then base name): a JSON file;
+1. the calibration input for the device (by tag, then base name): a JSON file,
+   used whatever its number of cameras (one that is not a calibration: the
+   export fails);
 2. the device's calibration candidates (1.1), in their order: the first that
    normalises with at least as many cameras as the device needs (stereo 2,
    mono 1);
@@ -509,21 +516,24 @@ UTF-8 and parse as a JSON object, else it is not a calibration.
 
 - `cameras`: if the object has an array `cameras`, each element's object
   `intrinsics`, with that element's `timeshift_cam_imu_s`; else if it has an
-  object `intrinsics`, that one camera, with `timeshift_cam_imu_s` from the top
-  level, else from `extrinsics`. A camera is `{model, image_size, fx, fy, cx,
+  object `intrinsics`, that one camera, with the top level's
+  `timeshift_cam_imu_s` when that key is present, else `extrinsics`'. (Keys
+  are looked up by presence: a present key that is not valid is not replaced by
+  the next one.) A camera is `{model, image_size, fx, fy, cx,
   cy, distortion, timeshift_cam_imu_s}`: `model` a string (missing: `radtan`),
   `image_size` 2 non-negative integers, `fx fy cx cy` numbers, `distortion` an
   array of numbers (missing: empty), timeshift a number or null. A camera
   missing any required field makes the whole file not a calibration; no camera
   likewise.
-- `T_cam0_imu`: the object's `T_cam0_imu`, else `T_cam_imu`, else
-  `extrinsics.T_cam_imu` unless `extrinsics.valid` is false; `T_cam1_cam0`: the
+- `T_cam0_imu`: the first present of the object's `T_cam0_imu`, `T_cam_imu`,
+  and `extrinsics.T_cam_imu` (that one only unless `extrinsics.valid` is false); `T_cam1_cam0`: the
   object's `T_cam1_cam0`. A matrix = at least 3 rows of at least 4 numbers;
   normalised to rows 0-2 columns 0-3 plus the row `[0, 0, 0, 1]`; anything else
   -> null.
 - `imu`: when the object has an object `imu`: `{gyro_noise_density,
   accel_noise_density, gyro_random_walk, accel_random_walk}`, each the number in
-  `imu`, else in `imu.noise_model`, else null; no `imu` object -> null.
+  `imu` (a number, not just a key), else in `imu.noise_model`, else null; no
+  `imu` object -> null.
 
 ---------------------------------------------------------------------------
 
@@ -551,7 +561,7 @@ value is unknown is left out. Records, in this order:
 | `frames` | frames exported per video, `,`-joined |
 | `first_frame` | per video the source index of the first exported frame (`k0`; 0 when none), `,`-joined |
 | `shutter`, `readout_time_us`, `frame_centered` | first video: 3.6; readout = its first non-zero `readout_time_us`, else 0 |
-| `sync` | first video's `.vts` header (v3+): flag `0x2` -> `master`, else `0x1` -> `synced`, else `not synced` |
+| `sync` | first video's `.vts` header (v3+): flag `0x2` -> `master`, else `0x1` -> `synced`, else `not synced`; v1 / v2: `not synced` |
 | `sync_quality_us`, `master_clock_offset_ns` | that header's fields (v3+; else left out) |
 | `device_id` | the first video's `moov/udta/tmfm` JSON `device_id` (non-empty string), else the `.imu` header's device id as 32 lower-case hex when not all zero |
 | `device_tag` | 1.1 |

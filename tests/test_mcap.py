@@ -649,6 +649,12 @@ def test_refusals_in_plain_words(tmp_path):
         export_bytes([tmp_path / "a"], t0_ns=10_000 * NS, t1_ns=10_001 * NS)
     with pytest.raises(X.ExportError, match="ends before it starts"):
         export_bytes([tmp_path / "a"], t0_ns=5, t1_ns=5)
+    imu = (tmp_path / "a" / "take1.imu").read_bytes()
+    (tmp_path / "a" / "take1.imu").write_bytes(bytes(range(64)) + imu[64:])     # a ciphertext sidecar
+    with pytest.raises(X.ExportError, match="encrypted"):
+        export_bytes([tmp_path / "a"])
+    (tmp_path / "a" / "take1.imu").write_bytes(b"x" * 63)                       # shorter than a header: no IMU
+    assert "/imu" not in [ch[1] for ch in MR.read(export_bytes([tmp_path / "a"])).channels.values()]
     (tmp_path / "a" / "take1.tkey").write_bytes(b"TKEY" + bytes(268))
     with pytest.raises(X.ExportError, match="encrypted"):
         export_bytes([tmp_path / "a"])

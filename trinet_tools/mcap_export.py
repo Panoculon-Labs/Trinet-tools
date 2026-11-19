@@ -497,14 +497,13 @@ def _encrypted(vf: CUT.VideoFiles, cam: CUT.CameraFiles, movie: M.Movie, track: 
     if track.n:
         with open(vf.mp4, "rb") as f:
             f.seek(int(track.offsets[0]))
-            if KEY_SEI_UUID in f.read(min(int(track.sizes[0]), 1 << 20)):
+            if KEY_SEI_UUID in f.read(int(track.sizes[0])):
                 return True
-    for p, magic in ((vf.vts, b"TRIVTS01"), (cam.imu, b"TRIMU001")):
-        if p is not None:
+    for p, magic, header in ((vf.vts, b"TRIVTS01", 32), (cam.imu, b"TRIMU001", IMU_HEADER)):
+        if p is not None and p.stat().st_size >= header:
             with open(p, "rb") as f:
-                head = f.read(8)
-            if len(head) == 8 and head != magic:
-                return True
+                if f.read(8) != magic:          # (a sidecar at least a header long without its magic: ciphertext)
+                    return True
     return False
 
 
