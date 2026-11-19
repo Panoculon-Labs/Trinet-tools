@@ -1145,9 +1145,12 @@ def main(argv=None) -> int:
                              "already)")
     a = ap.parse_args(argv)
     files = a.files
+    tmp = None
     try:
         if not oracle and len(files) == 1 and not Path(files[0]).is_dir():
             files = legacy_files(files[0])
+            if files and files[0].parent.name.startswith("trinet_mcap_"):
+                tmp = files[0].parent              # (links + sidecars from the video's TMF: removed after)
         roles = _kv(a.role, "role")
         cal: dict = {}
         lone = None
@@ -1192,6 +1195,11 @@ def main(argv=None) -> int:
     except (ExportError, CUT.CutError, M.Mp4Error) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    finally:
+        if tmp is not None:
+            import shutil  # noqa: PLC0415
+
+            shutil.rmtree(tmp, ignore_errors=True)
     if oracle:
         print(json.dumps(rep), file=sys.stderr)
     else:
