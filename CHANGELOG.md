@@ -85,6 +85,34 @@ cut is itself a valid Trinet recording.
   byte for byte (all seven sample files that carry TMF).
 - About 0.3 s per GB on a laptop SSD (the video is a kernel-level copy).
 
+## Unreleased — decrypt encrypted recordings (`scripts/decrypt_recordings.py`)
+
+Camera firmware 0.5.16 can encrypt card recordings to the owner's RSA-2048 key
+(guide: https://docs.panoculonlabs.com/data/encryption/). This adds the tool
+that makes the key pair (`keygen`, `export-pubkey`; `export-signing-key` writes
+an unencrypted copy of the private key for a phone that cannot open a
+passphrase-protected one) and decrypts a take, a folder or a whole card
+(`decrypt`) into ordinary recordings: the MP4 keeps its layout and decodes to
+the original frames, the `.imu` / `.vts` / `.tel` come back byte-identical.
+Stereo takes (both eyes, one `.tkey`) and split recordings are handled. A wrong
+private key is refused with the take's key ID, and a take that fails leaves no
+output behind. Library: `trinet_tools.decrypt`. Needs `cryptography`.
+Tested on a take encrypted by the camera's own code
+(`tests/fixtures/encrypted_take`, with a throw-away test key).
+
+## Unreleased — check recordings and kit takes (`scripts/check_recording.py`)
+
+One report per take: frames in the `.vts` and the `.mp4`, dropped frames
+(counted from intervals over 1.5 frame periods; the first second is reported
+separately as start-up), measured fps, duration, video bitrate, codec, audio,
+whether the motion data and timestamps are also embedded in the `.mp4`, and the
+`.imu` rate and longest gap. Give it per-camera folders and it matches kit takes
+by their `grp` number, then reports for each camera whether it was synced and
+its frame alignment to the kit's master (median, p95, max, first 2 s skipped),
+plus left/right eye alignment on stereo cameras. Kit takes are expected at about
+29.7 fps; single cameras at 30. `--json` writes the full report; exit status 1
+if any check warned.
+
 ## Unreleased — get a camera's calibration (`scripts/get_calibration.py`)
 
 Reads the calibration stored on a camera and writes it as `calibration.json`,

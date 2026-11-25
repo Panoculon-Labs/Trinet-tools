@@ -175,6 +175,24 @@ frames) is reported and left as it is. Library: `trinet_tools.repair`
 (`classify`, `repair_mp4`, `repair_sidecars`, `repair_take`); the algorithm,
 box by box, is [`docs/repair.md`](docs/repair.md).
 
+### Encrypted recordings: make a key, decrypt a card
+
+With camera firmware 0.5.16 or newer the camera can encrypt everything it writes
+to its card (guide: https://docs.panoculonlabs.com/data/encryption/). Make the
+key pair once, install the `.tvk` on the camera from the Trinet app, and keep
+the `.pem` secret:
+
+```bash
+python3 scripts/decrypt_recordings.py keygen my_key.pem my_key.tvk --passphrase
+
+# Decrypt a take, a folder or a whole card into ordinary recordings
+# (originals untouched; keep each take's .tkey with it):
+python3 scripts/decrypt_recordings.py decrypt --key my_key.pem --out decrypted/ /media/SD/Trinet
+```
+
+A private key that isn't the take's key is refused with the take's key ID, and
+nothing is written for that take.
+
 ### Parse a recording in Python
 
 ```python
@@ -225,6 +243,27 @@ python scripts/visualize.py path/to/recording.mp4 \
 
 Works on a triple of files (`recording.mp4 + recording.imu + recording.vts`)
 or on a single UVC MP4 after running the SEI extractor.
+
+### Check a recording or a kit take
+
+`check_recording.py` reports frame drops, measured frame rate, duration,
+bitrate, codec, audio and motion data for each video stream, and — for a kit
+take — whether every camera was synced and how closely its frames line up with
+the kit's master camera.
+
+```bash
+# one recording (a stereo eye checks both eyes)
+python scripts/check_recording.py path/to/recording1_1.mp4
+
+# a kit: one folder per camera; takes are matched by their grp number
+python scripts/check_recording.py my-session/head my-session/left my-session/right \
+    --take grp143024 --json report.json
+```
+
+Kit takes run at about 29.7 fps by design so every camera can hold its frames in
+step with the master; a camera recording on its own runs at 30 fps. The exit
+status is 1 if any check warned, so it can gate a batch. `ffprobe` adds the
+codec, bitrate and `.mp4` frame count.
 
 ### Visualize multiple cameras together (synced)
 
