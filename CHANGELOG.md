@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — re-date recordings made without the camera's clock (`scripts/set_recording_time.py`)
+
+- `trinet_tools/retime.py` + `scripts/set_recording_time.py`: give a take its
+  real start time when the camera recorded without its clock set (dated 1980,
+  1970 or 2021). Writes the creation/modification time of every movie, track
+  and media header of each MP4 in place (fixed-size fields: no remux, video,
+  audio and encryption untouched) and sets the file time of every file of the
+  take (`.mp4 .imu .vts .tel .json .tkey .wav`, stereo `_L`/`_R`, chunked
+  `partNNN`). One take with `--start`, one time per take with `--map CSV`, or
+  `--keep-spacing` to shift all takes by the same amount; `--list`, `--dry-run`,
+  `--utc` / `--tz`. `tests/test_retime.py` (10 tests, incl. an encrypted take
+  that still decrypts to its original frames).
+
 ## Unreleased — MCAP for kits and windows, without ffmpeg (`trinet_tools.mcap_export`, `docs/mcap.md`)
 
 - `trinet_tools/mcap_writer.py`: a dependency-free MCAP writer (standard library

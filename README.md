@@ -16,6 +16,8 @@ This repository gives you everything you need to:
   composite for sanity checking and demos.
 - **Export** a recording to MCAP for Foxglove and ROS 2 tooling.
 - **Timestamp** card recordings in UTC from the phone app's wireless status log.
+- **Re-date** recordings made while the camera's clock was not set (dated 1980,
+  1970 or 2021): give the real start time and the MP4s and file dates get it.
 - **Combine** several cameras from the same take into one synced, side-by-side
   video — optionally with a per-camera orientation gizmo — so a multi-camera rig
   (e.g. a head plus two wrist cameras) plays back on a single shared timeline.
@@ -427,6 +429,29 @@ python scripts/wireless_utc.py phone_export.jsonl.gz --recordings cards/ --per-f
 Keep the phone app monitoring for the whole session. Method, accuracy and
 output columns: [docs/wireless_utc.md](docs/wireless_utc.md); the log format:
 [docs/wireless_log_format.md](docs/wireless_log_format.md).
+
+### Recordings dated 1980 or 2021? Give them the right date
+
+If the camera's clock was not set when it recorded (it was not synced with the
+app, or its clock accessory lost its time), its takes carry a placeholder date.
+Tell the tool when a take really started; it writes that date into the take's
+MP4 files (in place: the video, audio and encryption are untouched) and sets
+every file of the take to it. The `.imu`/`.vts` sidecars carry no calendar date
+and are not changed.
+
+```bash
+python scripts/set_recording_time.py /media/CARD/Trinet --list           # takes and their dates
+python scripts/set_recording_time.py take0003_L.mp4 --start "2026-11-30 14:05:00"
+python scripts/set_recording_time.py take0003_L.mp4 --start "2026-11-30 08:35" --utc
+python scripts/set_recording_time.py /media/CARD/Trinet --map times.csv  # take,start per line
+python scripts/set_recording_time.py /media/CARD/Trinet --start "2026-11-30 09:10" --keep-spacing
+```
+
+Times are `YYYY-MM-DD HH:MM[:SS]`, in this computer's local time unless you add
+`--utc`, `--tz +05:30` or a `+05:30` / `Z` suffix. `--keep-spacing` is for a
+camera whose clock ran but was wrong (e.g. started at 2021-01-01): give the real
+start of the first take and every take moves by the same amount. `--dry-run`
+shows what would change without writing anything.
 
 ### Inspect a recording from the shell (no plots, just numbers)
 
